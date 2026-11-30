@@ -6,6 +6,8 @@ release and the app shows this file under **Help → Changelog**.
 
 ## [Unreleased]
 
+## [0.1.0 build 51] — 2026-11-30
+
 ### Added
 - **Connections dock: connected time.** A new column next to Bit Rate and Databases shows how long each bus has been connected (`H:MM:SS`). The time comes from the backend, so it survives a page reload and does not restart when you switch between Listen-Only and Active.
 - **Simulation: Gear indicator.** Add a Gear instrument from the palette to show the current gear (P, R, N, D, 1–6 …) as a large letter with the full gear strip beside it. Labels come from the signal's value table, or you can edit them in the Inspector.
