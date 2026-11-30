@@ -8,6 +8,15 @@ name: CI
 on:
   push:
     branches: [main, development]
+    # A push that changes ONLY these files runs no checks and makes no release (a push to main
+    # is the release path). Any other changed file in the same push runs everything as usual.
+    # CHANGELOG.md is bundled into Help > Changelog; a changelog-only push ships with the next release.
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'planning/**'
+      - '.claude/**'
+      - 'skills-lock.json'
   pull_request:
     branches: [main, development]
 
