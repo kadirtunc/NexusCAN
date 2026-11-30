@@ -95,7 +95,7 @@ DBC Studio'da veritabanı satırındaki **Edit DB** ile mesajları, sinyalleri, 
 
 ### CANsub bağlantıları
 
-**CSS Electronics CANsub.2 / CANsub.4** adaptörlerini Windows, macOS ve Linux'ta USB veya Ethernet üzerinden bağlayabilirsiniz. Connection Profile Editor'da **CSS Electronics CANsub** seçin ve mDNS ile bulunan bir cihazı ya da host/IP ve Device ID ile eklediğiniz cihazı seçin. Sürücü donanım zaman damgalarını kullanır ve Listen-Only modunu cihazda uygular. Panic Stop, cihazdaki TX kuyruğunu ve periyodik gönderimleri de temizler.
+**CSS Electronics [CANsub.2](https://www.csselectronics.com/products/can-fd-usb-interface-ethernet-cansub-2) / [CANsub.4](https://www.csselectronics.com/products/can-bus-interface-usb-ethernet-cansub-4)** adaptörlerini Windows, macOS ve Linux'ta USB veya Ethernet üzerinden bağlayabilirsiniz. Connection Profile Editor'da **CSS Electronics CANsub** seçin ve mDNS ile bulunan bir cihazı ya da host/IP ve Device ID ile eklediğiniz cihazı seçin. Sürücü donanım zaman damgalarını kullanır ve Listen-Only modunu cihazda uygular. Panic Stop, cihazdaki TX kuyruğunu ve periyodik gönderimleri de temizler.
 
 `nexuscan cansub-selftest <host>` komutu Listen-Only alım istatistiklerini, saat farkını ve error frame'leri JSON olarak raporlar. İsteğe bağlı iki kanallı TX loopback testi de desteklenir.
 
@@ -251,7 +251,7 @@ NexusCAN şu an **v0.1 önizleme** aşamasında. Neyin hazır, neyin yolda oldu�
 
 | Alan | Hazır | Sırada |
 |---|---|---|
-| Adapters | SocketCAN (Linux), SLCAN (tüm işletim sistemleri), mock simülatörler, dosyadan oynatma. **gs_usb / candleLight** (sürücü kurulumu gerektirmez), **PCAN-Basic** ve **CANsub.2 / CANsub.4** sürücüleri yazıldı. | gs_usb ve PCAN için gerçek donanım testleri, Kvaser, Vector XL |
+| Adapters | SocketCAN (Linux), SLCAN (tüm işletim sistemleri), mock simülatörler, dosyadan oynatma. **gs_usb / candleLight** (sürücü kurulumu gerektirmez), **PCAN-Basic** ve **[CANsub.2](https://www.csselectronics.com/products/can-fd-usb-interface-ethernet-cansub-2) / [CANsub.4](https://www.csselectronics.com/products/can-bus-interface-usb-ethernet-cansub-4)** sürücüleri yazıldı. | gs_usb ve PCAN için gerçek donanım testleri, Kvaser, Vector XL |
 | Safety | Varsayılan Listen-Only, opsiyonel Hardware Listen-Only, onaylı Arm, Stop All TX | Tüm adaptörlerde donanım Listen-Only doğrulaması |
 | Diagnostics | UDS client, ECU Graph, Passive Discovery, Physical Sweep, Traffic Dock, DID / DTC / UDS Console, OBD-II, flash, seed/key, ECU kayıtları, Flow Editor, Workbench, Diagnostic Simulation | Workbench'te toplu çalıştırma ve rapor, çok ECU'lu akışlar, ODX/CDD |
 | Recording | Trace kaydı ve replay, BLF/ASC/TRC/CSV/candump, ASAM MF4 içe aktarma | Tetiklemeli kayıt, ASAM MF4 dışa aktarma |

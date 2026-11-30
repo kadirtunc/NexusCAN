@@ -91,7 +91,7 @@ In DBC Studio, choose **Edit DB** on a database row to edit messages, signals, E
 
 ### CANsub connections
 
-Connect **CSS Electronics CANsub.2 / CANsub.4** adapters over USB or Ethernet on Windows, macOS and Linux. Choose **CSS Electronics CANsub** in the Connection Profile Editor and select a device discovered via mDNS or add it by host/IP and Device ID. The driver uses hardware timestamps and device-enforced Listen-Only. Panic Stop also clears the device's TX queue and periodic jobs.
+Connect **CSS Electronics [CANsub.2](https://www.csselectronics.com/products/can-fd-usb-interface-ethernet-cansub-2) / [CANsub.4](https://www.csselectronics.com/products/can-bus-interface-usb-ethernet-cansub-4)** adapters over USB or Ethernet on Windows, macOS and Linux. Choose **CSS Electronics CANsub** in the Connection Profile Editor and select a device discovered via mDNS or add it by host/IP and Device ID. The driver uses hardware timestamps and device-enforced Listen-Only. Panic Stop also clears the device's TX queue and periodic jobs.
 
 Run `nexuscan cansub-selftest <host>` for a JSON report with Listen-Only receive statistics, clock offset and error frames. The command also supports an optional two-channel TX loopback test.
 
@@ -255,7 +255,7 @@ NexusCAN is a **v0.1 preview**. What is real today and what is next, without mar
 
 | Area | Available | Next |
 |---|---|---|
-| Adapters | SocketCAN (Linux), SLCAN (serial, all OS), mock0/mock1 simulators, file replay; **gs_usb / candleLight in pure Rust** (`nusb`, no driver install), **PCAN-Basic** (runtime-loaded), and **CANsub.2 / CANsub.4** | Hardware reports for gs_usb and PCAN on Windows / macOS, Kvaser, Vector XL |
+| Adapters | SocketCAN (Linux), SLCAN (serial, all OS), mock0/mock1 simulators, file replay; **gs_usb / candleLight in pure Rust** (`nusb`, no driver install), **PCAN-Basic** (runtime-loaded), and **[CANsub.2](https://www.csselectronics.com/products/can-fd-usb-interface-ethernet-cansub-2) / [CANsub.4](https://www.csselectronics.com/products/can-bus-interface-usb-ethernet-cansub-4)** | Hardware reports for gs_usb and PCAN on Windows / macOS, Kvaser, Vector XL |
 | Safety | Listen-Only default (shown per bus as HW / SW / virtual), opt-in fail-closed hardware Listen-Only, confirmed Arm, Stop All TX that waits for in-flight writes, explicit Clear Panic, TX gate on every path | Hardware listen-only verified on every adapter family |
 | Diagnostics | UDS client, ECU graph, passive discovery, physical sweep, traffic dock, DID / `0x19` DTC reports / console, OBD-II Mode 01, flashing (`34/36/37`), seed/key providers, ECU registry, Flow Editor, Workbench (single-cell runs), Diagnostic Simulation panels | Workbench queues and report export, multi-ECU procedures, ODX/CDD |
 | Recording | Trace capture and replay, BLF/ASC/TRC/CSV/candump, ASAM MF4 import | Lossless backend recorder with triggers, ASAM MF4 export |
