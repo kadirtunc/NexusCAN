@@ -9,12 +9,14 @@ export type SimulationWidgetKind =
   | 'numeric'
   | 'led'
   | 'enum_badge'
+  | 'gear'
   | 'graph'
   | 'map'
   | 'button'
   | 'checkbox'
   | 'combobox'
   | 'slider'
+  | 'knob'
   | 'textbox'
   | 'group';
 
@@ -64,18 +66,25 @@ export interface SimulationComboOptionDto {
   value: number;
 }
 
-export interface SimulationWidgetConfigDto {
-  // Gauge / Bar / Slider shared bounds & zones
+export interface SimulationValueScaleDto {
   min?: number;
   max?: number;
-  step?: number;
   warnLow?: number | null;
   warnHigh?: number | null;
   critLow?: number | null;
   critHigh?: number | null;
+}
+
+export interface SimulationWidgetConfigDto extends SimulationValueScaleDto {
+  // Gauge / Bar / Slider shared presentation
+  step?: number;
   majorTicks?: number;
   showNeedle?: boolean;
   showDigital?: boolean;
+  gaugeAppearance?: 'cockpit' | 'semicircle' | 'hud';
+  /** Mode 01 PID from the Diagnostics catalog. Overrides the saved CAN binding for gauges. */
+  gaugeObdPid?: number;
+  gaugeObdScale?: SimulationValueScaleDto;
 
   // Bar options
   orientation?: 'horizontal' | 'vertical';
@@ -91,7 +100,7 @@ export interface SimulationWidgetConfigDto {
   onLabel?: string;
   offLabel?: string;
 
-  // Enum Badge options
+  // Enum Badge / Gear Indicator options (raw value -> label, e.g. { "0": "P", "1": "R" })
   enumMap?: Record<string, string>;
 
   // Multi-trace Graph options

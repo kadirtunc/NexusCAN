@@ -15,6 +15,7 @@ import {
   Unlink,
   X,
 } from 'lucide-react';
+import { PID_CATALOG } from '../../types/diagnostics';
 import { useI18n, type TranslationKey } from '../../i18n';
 import type {
   DatabaseSchemaDto,
@@ -30,6 +31,7 @@ import type {
   SimulationTextFormat,
   SimulationTextMode,
   SimulationSignalBindingDto,
+  SimulationValueScaleDto,
   SimulationWaveformKind,
   SimulationWidgetConfigDto,
   SimulationWidgetDto,
@@ -62,11 +64,13 @@ const GROUP_QUICK_ADD_OPTIONS: ReadonlyArray<GroupQuickAddOptionDef> = [
   { kind: 'checkbox', labelKey: 'simInsp.groupAdd.checkbox' },
   { kind: 'combobox', labelKey: 'simInsp.groupAdd.combobox' },
   { kind: 'slider', labelKey: 'simInsp.groupAdd.slider' },
+  { kind: 'knob', labelKey: 'simInsp.groupAdd.knob' },
   { kind: 'gauge', labelKey: 'simInsp.groupAdd.gauge' },
   { kind: 'bar', labelKey: 'simInsp.groupAdd.bar' },
   { kind: 'numeric', labelKey: 'simInsp.groupAdd.numeric' },
   { kind: 'led', labelKey: 'simInsp.groupAdd.led' },
   { kind: 'enum_badge', labelKey: 'simInsp.groupAdd.enum' },
+  { kind: 'gear', labelKey: 'simInsp.groupAdd.gear' },
   { kind: 'graph', labelKey: 'simInsp.groupAdd.graph' },
   { kind: 'map', labelKey: 'simInsp.groupAdd.map' },
 ];
@@ -91,12 +95,14 @@ const WIDGET_KIND_OPTIONS: ReadonlyArray<WidgetKindOptionDef> = [
   { value: 'numeric', labelKey: 'simInsp.kind.numeric' },
   { value: 'led', labelKey: 'simInsp.kind.led' },
   { value: 'enum_badge', labelKey: 'simInsp.kind.enum_badge' },
+  { value: 'gear', labelKey: 'simInsp.kind.gear' },
   { value: 'graph', labelKey: 'simInsp.kind.graph' },
   { value: 'map', labelKey: 'simInsp.kind.map' },
   { value: 'button', labelKey: 'simInsp.kind.button' },
   { value: 'checkbox', labelKey: 'simInsp.kind.checkbox' },
   { value: 'combobox', labelKey: 'simInsp.kind.combobox' },
   { value: 'slider', labelKey: 'simInsp.kind.slider' },
+  { value: 'knob', labelKey: 'simInsp.kind.knob' },
   { value: 'textbox', labelKey: 'simInsp.kind.textbox' },
   { value: 'group', labelKey: 'simInsp.kind.group' },
 ];
@@ -351,6 +357,21 @@ export function SimulationInspectorSidebar({
     );
   }, [pickerQuery, visibleCatalogPairs]);
 
+  const obdGaugePid = selectedWidget?.kind === 'gauge' && !renderBindingSection
+    ? PID_CATALOG.find((item) => item.pid === selectedWidget.config.gaugeObdPid)
+    : undefined;
+  const selectedScale = obdGaugePid ? selectedWidget?.config.gaugeObdScale : selectedWidget?.config;
+
+  function updateScale(patch: SimulationValueScaleDto): void {
+    if (!selectedWidget) return;
+    onUpdateWidget(selectedWidget.id, (widget) => ({
+      ...widget,
+      config: obdGaugePid
+        ? { ...widget.config, gaugeObdScale: { ...widget.config.gaugeObdScale, ...patch } }
+        : { ...widget.config, ...patch },
+    }));
+  }
+
   const boundCatalogEntry = useMemo<LoadedSimulationDatabaseEntry | null>(() => {
     if (!selectedWidget?.binding) return null;
     const b = selectedWidget.binding;
@@ -478,7 +499,8 @@ export function SimulationInspectorSidebar({
       if (
         prev.kind === 'gauge' ||
         prev.kind === 'bar' ||
-        prev.kind === 'slider'
+        prev.kind === 'slider' ||
+        prev.kind === 'knob'
       ) {
         nextCfg.min = nextBinding.min;
         nextCfg.max = nextBinding.max;
@@ -1092,6 +1114,34 @@ export function SimulationInspectorSidebar({
             )}
           </div>
 
+          {selectedWidget.kind === 'gauge' && (
+            <label className="block space-y-1 rounded-[2px] border border-hairline bg-canvas p-2.5">
+              <span className="block font-semibold uppercase text-ink">{t('simInsp.gauge.appearance')}</span>
+              <select
+                disabled={!canMutate}
+                value={selectedWidget.config.gaugeAppearance ?? 'classic'}
+                onChange={(e) => {
+                  const appearance = (['cockpit', 'semicircle', 'hud'] as const)
+                    .find((option) => option === e.target.value);
+                  onUpdateWidget(selectedWidget.id, (w) => ({
+                    ...w,
+                    config: { ...w.config, gaugeAppearance: appearance },
+                  }));
+                }}
+                className="h-7 w-full rounded-[2px] border border-hairline bg-surface px-1.5 text-ink"
+              >
+                <optgroup label={t('simInsp.gauge.arcStyles')}>
+                  <option value="classic">{t('simInsp.gauge.classic')}</option>
+                  <option value="semicircle">{t('simInsp.gauge.semicircle')}</option>
+                </optgroup>
+                <optgroup label={t('simInsp.gauge.digitalStyles')}>
+                  <option value="cockpit">{t('simInsp.gauge.cockpit')}</option>
+                  <option value="hud">{t('simInsp.gauge.hud')}</option>
+                </optgroup>
+              </select>
+            </label>
+          )}
+
           {/* General Metadata & Grid Coordinates */}
           <div className="space-y-2.5">
             <label className="block space-y-1">
@@ -1283,8 +1333,34 @@ export function SimulationInspectorSidebar({
           {/* Custom data-source binding (e.g. UDS) replaces the DBC picker when provided */}
           {selectedWidget.kind !== 'group' && renderBindingSection?.(selectedWidget)}
 
+          {selectedWidget.kind === 'gauge' && !renderBindingSection && (
+            <label className="block space-y-1 rounded-[2px] border border-hairline bg-canvas p-2.5">
+              <span className="block font-semibold uppercase text-ink">{t('simInsp.gauge.source')}</span>
+              <select
+                disabled={!canMutate}
+                value={obdGaugePid?.pid ?? ''}
+                onChange={(e) => {
+                  const pid = e.target.value === '' ? undefined : Number(e.target.value);
+                  onUpdateWidget(selectedWidget.id, (w) => ({
+                    ...w,
+                    config: { ...w.config, gaugeObdPid: pid, gaugeObdScale: undefined },
+                  }));
+                }}
+                className="h-7 w-full rounded-[2px] border border-hairline bg-surface px-1.5 font-mono tabular-nums text-ink"
+              >
+                <option value="">{t('simInsp.gauge.canSource')}</option>
+                {PID_CATALOG.map((item) => (
+                  <option key={item.pid} value={item.pid}>
+                    OBD-II 0x{item.pid.toString(16).toUpperCase().padStart(2, '0')} · {item.name} ({item.unit})
+                  </option>
+                ))}
+              </select>
+              {obdGaugePid && <span className="block text-muted">{t('simInsp.gauge.obdHint')}</span>}
+            </label>
+          )}
+
           {/* Multi-DBC Smart SignalBindingPicker (for all non-group widgets) */}
-          {selectedWidget.kind !== 'group' && !renderBindingSection && (
+          {selectedWidget.kind !== 'group' && !renderBindingSection && !obdGaugePid && (
             <div className="space-y-2 rounded-[2px] border border-hairline bg-canvas p-2.5">
               <div className="flex items-center justify-between">
                 <span className="inline-flex items-center gap-1 font-semibold uppercase text-ink">
@@ -1730,7 +1806,8 @@ export function SimulationInspectorSidebar({
 
             {(selectedWidget.kind === 'gauge' ||
               selectedWidget.kind === 'bar' ||
-              selectedWidget.kind === 'slider') && (
+              selectedWidget.kind === 'slider' ||
+              selectedWidget.kind === 'knob') && (
               <div className="grid grid-cols-2 gap-1.5">
                 <label className="space-y-0.5">
                   <span className="block text-[9px] text-subtle">
@@ -1741,19 +1818,12 @@ export function SimulationInspectorSidebar({
                     disabled={!canMutate}
                     step="any"
                     value={
-                      selectedWidget.config.min ??
+                      selectedScale?.min ??
+                      obdGaugePid?.min ??
                       selectedWidget.binding?.min ??
                       0
                     }
-                    onChange={(e) =>
-                      onUpdateWidget(selectedWidget.id, (w) => ({
-                        ...w,
-                        config: {
-                          ...w.config,
-                          min: Number(e.target.value) || 0,
-                        },
-                      }))
-                    }
+                    onChange={(e) => updateScale({ min: parseOptionalNumber(e.target.value) ?? undefined })}
                     className="h-6 w-full rounded-[2px] border border-hairline bg-surface px-1.5 text-ink"
                   />
                 </label>
@@ -1766,19 +1836,12 @@ export function SimulationInspectorSidebar({
                     disabled={!canMutate}
                     step="any"
                     value={
-                      selectedWidget.config.max ??
+                      selectedScale?.max ??
+                      obdGaugePid?.max ??
                       selectedWidget.binding?.max ??
                       100
                     }
-                    onChange={(e) =>
-                      onUpdateWidget(selectedWidget.id, (w) => ({
-                        ...w,
-                        config: {
-                          ...w.config,
-                          max: Number(e.target.value) || 0,
-                        },
-                      }))
-                    }
+                    onChange={(e) => updateScale({ max: parseOptionalNumber(e.target.value) ?? undefined })}
                     className="h-6 w-full rounded-[2px] border border-hairline bg-surface px-1.5 text-ink"
                   />
                 </label>
@@ -1797,17 +1860,9 @@ export function SimulationInspectorSidebar({
                     type="number"
                     disabled={!canMutate}
                     step="any"
-                    value={selectedWidget.config.warnLow ?? ''}
+                    value={selectedScale?.warnLow ?? ''}
                     placeholder="—"
-                    onChange={(e) =>
-                      onUpdateWidget(selectedWidget.id, (w) => ({
-                        ...w,
-                        config: {
-                          ...w.config,
-                          warnLow: parseOptionalNumber(e.target.value),
-                        },
-                      }))
-                    }
+                    onChange={(e) => updateScale({ warnLow: parseOptionalNumber(e.target.value) })}
                     className="h-6 w-full rounded-[2px] border border-hairline bg-surface px-1.5 text-ink"
                   />
                 </label>
@@ -1819,17 +1874,9 @@ export function SimulationInspectorSidebar({
                     type="number"
                     disabled={!canMutate}
                     step="any"
-                    value={selectedWidget.config.warnHigh ?? ''}
+                    value={selectedScale?.warnHigh ?? ''}
                     placeholder="—"
-                    onChange={(e) =>
-                      onUpdateWidget(selectedWidget.id, (w) => ({
-                        ...w,
-                        config: {
-                          ...w.config,
-                          warnHigh: parseOptionalNumber(e.target.value),
-                        },
-                      }))
-                    }
+                    onChange={(e) => updateScale({ warnHigh: parseOptionalNumber(e.target.value) })}
                     className="h-6 w-full rounded-[2px] border border-hairline bg-surface px-1.5 text-ink"
                   />
                 </label>
@@ -1841,17 +1888,9 @@ export function SimulationInspectorSidebar({
                     type="number"
                     disabled={!canMutate}
                     step="any"
-                    value={selectedWidget.config.critLow ?? ''}
+                    value={selectedScale?.critLow ?? ''}
                     placeholder="—"
-                    onChange={(e) =>
-                      onUpdateWidget(selectedWidget.id, (w) => ({
-                        ...w,
-                        config: {
-                          ...w.config,
-                          critLow: parseOptionalNumber(e.target.value),
-                        },
-                      }))
-                    }
+                    onChange={(e) => updateScale({ critLow: parseOptionalNumber(e.target.value) })}
                     className="h-6 w-full rounded-[2px] border border-hairline bg-surface px-1.5 text-ink"
                   />
                 </label>
@@ -1863,17 +1902,9 @@ export function SimulationInspectorSidebar({
                     type="number"
                     disabled={!canMutate}
                     step="any"
-                    value={selectedWidget.config.critHigh ?? ''}
+                    value={selectedScale?.critHigh ?? ''}
                     placeholder="—"
-                    onChange={(e) =>
-                      onUpdateWidget(selectedWidget.id, (w) => ({
-                        ...w,
-                        config: {
-                          ...w.config,
-                          critHigh: parseOptionalNumber(e.target.value),
-                        },
-                      }))
-                    }
+                    onChange={(e) => updateScale({ critHigh: parseOptionalNumber(e.target.value) })}
                     className="h-6 w-full rounded-[2px] border border-hairline bg-surface px-1.5 text-ink"
                   />
                 </label>
@@ -1920,7 +1951,7 @@ export function SimulationInspectorSidebar({
                         }))
                       }
                     />
-                    {t('simInsp.params.needle')}
+                    {t(selectedWidget.config.gaugeAppearance ? 'simInsp.gauge.marker' : 'simInsp.params.needle')}
                   </label>
                   <label className="inline-flex items-center gap-1.5 text-ink">
                     <input
@@ -2123,7 +2154,7 @@ export function SimulationInspectorSidebar({
               </div>
             )}
 
-            {selectedWidget.kind === 'enum_badge' && (
+            {(selectedWidget.kind === 'enum_badge' || selectedWidget.kind === 'gear') && (
               <div className="space-y-1.5">
                 {boundSchemaSignal &&
                   Object.keys(boundSchemaSignal.enumTable).length > 0 &&
@@ -3803,7 +3834,7 @@ export function SimulationInspectorSidebar({
               </div>
             )}
 
-            {selectedWidget.kind === 'slider' && (
+            {(selectedWidget.kind === 'slider' || selectedWidget.kind === 'knob') && (
               <div className="space-y-1.5">
                 <label className="block space-y-0.5">
                   <span className="text-[9px] text-subtle">
@@ -3827,23 +3858,25 @@ export function SimulationInspectorSidebar({
                     className="h-6 w-full rounded-[2px] border border-hairline bg-surface px-1.5 text-ink"
                   />
                 </label>
-                <label className="inline-flex items-center gap-1.5 pt-1 text-ink">
-                  <input
-                    type="checkbox"
-                    disabled={!canMutate}
-                    checked={selectedWidget.config.showNumericInput ?? true}
-                    onChange={(e) =>
-                      onUpdateWidget(selectedWidget.id, (w) => ({
-                        ...w,
-                        config: {
-                          ...w.config,
-                          showNumericInput: e.target.checked,
-                        },
-                      }))
-                    }
-                  />
-                  {t('simInsp.params.sldShowNumeric')}
-                </label>
+                {selectedWidget.kind === 'slider' && (
+                  <label className="inline-flex items-center gap-1.5 pt-1 text-ink">
+                    <input
+                      type="checkbox"
+                      disabled={!canMutate}
+                      checked={selectedWidget.config.showNumericInput ?? true}
+                      onChange={(e) =>
+                        onUpdateWidget(selectedWidget.id, (w) => ({
+                          ...w,
+                          config: {
+                            ...w.config,
+                            showNumericInput: e.target.checked,
+                          },
+                        }))
+                      }
+                    />
+                    {t('simInsp.params.sldShowNumeric')}
+                  </label>
+                )}
               </div>
             )}
 
@@ -4019,7 +4052,8 @@ export function SimulationInspectorSidebar({
               (selectedWidget.kind === 'button' ||
               selectedWidget.kind === 'checkbox' ||
               selectedWidget.kind === 'combobox' ||
-              selectedWidget.kind === 'slider') && (
+              selectedWidget.kind === 'slider' ||
+              selectedWidget.kind === 'knob') && (
               <div className="border-t border-hairline pt-2">
                 <label className="block space-y-0.5">
                   <span className="text-[9px] text-subtle">

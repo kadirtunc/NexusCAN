@@ -1,4 +1,15 @@
 export const simInspectorPaletteTr = {
+  'simInsp.gauge.source': "VERİ KAYNAĞI",
+  'simInsp.gauge.canSource': "CAN sinyali (DBC/KCD)",
+  'simInsp.gauge.obdHint': "Diagnostics oturumunu açıp Canlı CAN modunda PID Oku düğmesini kullanın.",
+  'simInsp.gauge.appearance': "GÖRÜNÜM",
+  'simInsp.gauge.classic': "Klasik",
+  'simInsp.gauge.cockpit': "Dijital kokpit",
+  'simInsp.gauge.semicircle': "Yarım yay",
+  'simInsp.gauge.hud': "Dijital HUD",
+  'simInsp.gauge.arcStyles': "Yaylı",
+  'simInsp.gauge.digitalStyles': "Dijital",
+  'simInsp.gauge.marker': "DEĞER İŞARETİ",
   // Common / Shared
   'simInsp.common.px': 'px',
 
@@ -8,12 +19,14 @@ export const simInspectorPaletteTr = {
   'simPal.items.numeric.label': 'Dijital Gösterge',
   'simPal.items.led.label': 'Durum Lambası (LED)',
   'simPal.items.enum_badge.label': 'Sembolik Durum Rozeti',
+  'simPal.items.gear.label': 'Vites Göstergesi (Gear)',
   'simPal.items.graph.label': '60 FPS Osiloskop',
   'simPal.items.map.label': 'OpenStreetMap / GNSS',
   'simPal.items.button.label': 'Bas / Kalıcı Buton',
   'simPal.items.checkbox.label': 'Aç/Kapa Anahtar (Toggle)',
   'simPal.items.combobox.label': 'Enum Açılır Liste (ComboBox)',
   'simPal.items.slider.label': 'Aralık Kaydırıcısı (Fader)',
+  'simPal.items.knob.label': 'Potansiyometre (Döner Knob)',
   'simPal.items.group.label': 'Alt Sistem Çerçevesi (Grup)',
 
   // Palette Sidebar Groups & Headers
@@ -87,17 +100,19 @@ export const simInspectorPaletteTr = {
   'simPal.genModal.createBtn': '[ TASLAK PANELİ OLUŞTUR VE AÇ ]',
 
   // Simulation Inspector Sidebar - Kind Options
-  'simInsp.kind.gauge': 'GAUGE (240° Kadran)',
+  'simInsp.kind.gauge': 'GAUGE (Gösterge)',
   'simInsp.kind.bar': 'BAR (Seviye Çubuğu)',
   'simInsp.kind.numeric': 'NUMERIC (Dijital Sayısal)',
   'simInsp.kind.led': 'LED (Durum Lambası)',
   'simInsp.kind.enum_badge': 'ENUM_BADGE (Sembolik Durum)',
+  'simInsp.kind.gear': 'GEAR (Vites Göstergesi)',
   'simInsp.kind.graph': 'GRAPH (60 FPS Tuval Osiloskop)',
   'simInsp.kind.map': 'MAP (OpenStreetMap / GNSS)',
   'simInsp.kind.button': 'BUTTON (Anlık/Kalıcı Buton)',
   'simInsp.kind.checkbox': 'CHECKBOX (Aç/Kapa Anahtar)',
   'simInsp.kind.combobox': 'COMBOBOX (Açılır Liste)',
   'simInsp.kind.slider': 'SLIDER (Aralık Fader)',
+  'simInsp.kind.knob': 'POT (Döner Potansiyometre)',
   'simInsp.kind.group': 'GROUP (Alt Sistem Çerçevesi)',
 
   // Simulation Inspector Sidebar - Waveform Options
@@ -112,11 +127,13 @@ export const simInspectorPaletteTr = {
   'simInsp.groupAdd.checkbox': '+ ONAY KUTUSU',
   'simInsp.groupAdd.combobox': '+ AÇILIR LİSTE',
   'simInsp.groupAdd.slider': '+ KAYDIRICI',
+  'simInsp.groupAdd.knob': '+ POT',
   'simInsp.groupAdd.gauge': '+ KADRAN',
   'simInsp.groupAdd.bar': '+ ÇUBUK',
   'simInsp.groupAdd.numeric': '+ DİJİTAL',
   'simInsp.groupAdd.led': '+ LED',
   'simInsp.groupAdd.enum': '+ ENUM',
+  'simInsp.groupAdd.gear': '+ VİTES',
   'simInsp.groupAdd.graph': '+ GRAFİK',
   'simInsp.groupAdd.map': '+ HARİTA',
 
@@ -342,6 +359,17 @@ export const simInspectorPaletteTr = {
 } as const;
 
 export const simInspectorPaletteEn: Record<keyof typeof simInspectorPaletteTr, string> = {
+  'simInsp.gauge.source': "DATA SOURCE",
+  'simInsp.gauge.canSource': "CAN signal (DBC/KCD)",
+  'simInsp.gauge.obdHint': "Open a Diagnostics session, then use Read PID in Live CAN mode.",
+  'simInsp.gauge.appearance': "APPEARANCE",
+  'simInsp.gauge.classic': "Classic",
+  'simInsp.gauge.cockpit': "Digital cockpit",
+  'simInsp.gauge.semicircle': "Semicircle",
+  'simInsp.gauge.hud': "Digital HUD",
+  'simInsp.gauge.arcStyles': "Arc",
+  'simInsp.gauge.digitalStyles': "Digital",
+  'simInsp.gauge.marker': "VALUE MARKER",
   // Common / Shared
   'simInsp.common.px': 'px',
 
@@ -351,12 +379,14 @@ export const simInspectorPaletteEn: Record<keyof typeof simInspectorPaletteTr, s
   'simPal.items.numeric.label': 'Digital Readout',
   'simPal.items.led.label': 'Status Lamp',
   'simPal.items.enum_badge.label': 'Symbolic State',
+  'simPal.items.gear.label': 'Gear Indicator',
   'simPal.items.graph.label': '60 FPS Oscilloscope',
   'simPal.items.map.label': 'OpenStreetMap / GNSS',
   'simPal.items.button.label': 'Push / Latch Button',
   'simPal.items.checkbox.label': 'Toggle Switch',
   'simPal.items.combobox.label': 'Enum ComboBox',
   'simPal.items.slider.label': 'Range Fader',
+  'simPal.items.knob.label': 'Potentiometer (Rotary Knob)',
   'simPal.items.group.label': 'Subsystem Frame',
 
   // Palette Sidebar Groups & Headers
@@ -430,17 +460,19 @@ export const simInspectorPaletteEn: Record<keyof typeof simInspectorPaletteTr, s
   'simPal.genModal.createBtn': '[ CREATE & OPEN DRAFT PANEL ]',
 
   // Simulation Inspector Sidebar - Kind Options
-  'simInsp.kind.gauge': 'GAUGE (240° Dial)',
+  'simInsp.kind.gauge': 'GAUGE',
   'simInsp.kind.bar': 'BAR (Level Meter)',
   'simInsp.kind.numeric': 'NUMERIC (Digital)',
   'simInsp.kind.led': 'LED (Status Lamp)',
   'simInsp.kind.enum_badge': 'ENUM_BADGE (Symbolic)',
+  'simInsp.kind.gear': 'GEAR (Gear Indicator)',
   'simInsp.kind.graph': 'GRAPH (60 FPS Canvas)',
   'simInsp.kind.map': 'MAP (OpenStreetMap / GNSS)',
   'simInsp.kind.button': 'BUTTON (Momentary/Toggle)',
   'simInsp.kind.checkbox': 'CHECKBOX (Switch)',
   'simInsp.kind.combobox': 'COMBOBOX (Dropdown)',
   'simInsp.kind.slider': 'SLIDER (Range Fader)',
+  'simInsp.kind.knob': 'POT (Rotary Potentiometer)',
   'simInsp.kind.group': 'GROUP (Subsystem Frame)',
 
   // Simulation Inspector Sidebar - Waveform Options
@@ -455,11 +487,13 @@ export const simInspectorPaletteEn: Record<keyof typeof simInspectorPaletteTr, s
   'simInsp.groupAdd.checkbox': '+ CHECKBOX',
   'simInsp.groupAdd.combobox': '+ COMBOBOX',
   'simInsp.groupAdd.slider': '+ SLIDER',
+  'simInsp.groupAdd.knob': '+ POT',
   'simInsp.groupAdd.gauge': '+ GAUGE',
   'simInsp.groupAdd.bar': '+ BAR',
   'simInsp.groupAdd.numeric': '+ NUMERIC',
   'simInsp.groupAdd.led': '+ LED',
   'simInsp.groupAdd.enum': '+ ENUM',
+  'simInsp.groupAdd.gear': '+ GEAR',
   'simInsp.groupAdd.graph': '+ GRAPH',
   'simInsp.groupAdd.map': '+ MAP',
 

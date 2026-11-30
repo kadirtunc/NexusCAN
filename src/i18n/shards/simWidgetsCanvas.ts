@@ -1,4 +1,10 @@
 export const simWidgetsCanvasTr = {
+  'simWdg.obd.read': "PID Oku",
+  'simWdg.obd.reading': "Yanıt bekleniyor",
+  'simWdg.obd.arm': "Açık Diagnostics oturumu ve aktif CAN hattı gerekli",
+  'simWdg.obd.failed': "Geçerli PID yanıtı alınamadı",
+  'simWdg.obd.sample': "Son okuma",
+  'simWdg.obd.waiting': "Okumaya hazır",
   // Common
   'simWdg.common.na': 'N/A',
   'simWdg.common.raw': 'HAM',
@@ -115,6 +121,12 @@ export const simWidgetsCanvasTr = {
 } as const;
 
 export const simWidgetsCanvasEn: Record<keyof typeof simWidgetsCanvasTr, string> = {
+  'simWdg.obd.read': "Read PID",
+  'simWdg.obd.reading': "Waiting for response",
+  'simWdg.obd.arm': "Open Diagnostics session and armed CAN bus required",
+  'simWdg.obd.failed': "No valid PID response",
+  'simWdg.obd.sample': "Last reading",
+  'simWdg.obd.waiting': "Ready to read",
   // Common
   'simWdg.common.na': 'N/A',
   'simWdg.common.raw': 'RAW',

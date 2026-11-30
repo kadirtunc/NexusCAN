@@ -994,6 +994,19 @@ export function enumTableToComboOptions(
   return entries;
 }
 
+/** Default raw-value -> label map of the Gear Indicator (used when neither VAL_ nor enumMap define one). */
+export const DEFAULT_GEAR_MAP: Readonly<Record<string, string>> = {
+  '0': 'N',
+  '1': '1',
+  '2': '2',
+  '3': '3',
+  '4': '4',
+  '5': '5',
+  '6': '6',
+  '7': 'R',
+  '8': 'P',
+};
+
 export const DEFAULT_WIDGET_SIZES: Record<
   SimulationWidgetKind,
   { w: number; h: number; title: string; accent: SimulationAccentColor }
@@ -1003,12 +1016,14 @@ export const DEFAULT_WIDGET_SIZES: Record<
   numeric: { w: 5, h: 3, title: 'Digital Readout', accent: 'cyan' },
   led: { w: 4, h: 3, title: 'Status Lamp', accent: 'emerald' },
   enum_badge: { w: 5, h: 3, title: 'Symbolic State', accent: 'blue' },
+  gear: { w: 6, h: 4, title: 'Gear Indicator', accent: 'amber' },
   graph: { w: 12, h: 6, title: 'Oscilloscope Trend', accent: 'cyan' },
   map: { w: 10, h: 7, title: 'GNSS Slippy Map', accent: 'cyan' },
   button: { w: 4, h: 3, title: 'Push Control', accent: 'amber' },
   checkbox: { w: 4, h: 3, title: 'Enable Switch', accent: 'emerald' },
   combobox: { w: 6, h: 3, title: 'State Selector', accent: 'blue' },
   slider: { w: 8, h: 3, title: 'Setpoint Fader', accent: 'cyan' },
+  knob: { w: 4, h: 5, title: 'Potentiometer', accent: 'cyan' },
   textbox: { w: 8, h: 3, title: 'Text Field', accent: 'cyan' },
   group: { w: 12, h: 8, title: 'ECU Subsystem Group', accent: 'steel' },
 };
@@ -1227,12 +1242,14 @@ const VALID_WIDGET_KINDS: ReadonlySet<string> = new Set<SimulationWidgetKind>([
   'numeric',
   'led',
   'enum_badge',
+  'gear',
   'graph',
   'map',
   'button',
   'checkbox',
   'combobox',
   'slider',
+  'knob',
   'textbox',
   'group',
 ]);
@@ -1335,6 +1352,10 @@ export function createDefaultWidget(
       break;
     case 'enum_badge':
       config.enumMap = { ...enumMap };
+      break;
+    case 'gear':
+      config.enumMap =
+        Object.keys(enumMap).length > 0 ? { ...enumMap } : { ...DEFAULT_GEAR_MAP };
       break;
     case 'graph':
       config.timeWindowSec = 15;
@@ -1467,6 +1488,7 @@ export function createDefaultWidget(
             ];
       break;
     case 'slider':
+    case 'knob':
       config.min = min;
       config.max = max;
       config.step =
@@ -1554,6 +1576,7 @@ function summarizeDraftPanelCounts(
         numerics += 1;
         break;
       case 'enum_badge':
+      case 'gear':
         enums += 1;
         break;
       case 'led':
@@ -1569,6 +1592,7 @@ function summarizeDraftPanelCounts(
       case 'checkbox':
       case 'combobox':
       case 'slider':
+      case 'knob':
       case 'textbox':
         controls += 1;
         break;

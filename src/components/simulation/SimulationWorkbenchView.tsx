@@ -278,6 +278,9 @@ export function SimulationWorkbenchView({
   const [savedSnapshotsById, setSavedSnapshotsById] = useState<
     Record<string, string>
   >({});
+  const previousPanelWorkspace = useRef(projState.projectId);
+  const savedSnapshotsRef = useRef(savedSnapshotsById);
+  savedSnapshotsRef.current = savedSnapshotsById;
   const [loadingPanels, setLoadingPanels] = useState<boolean>(true);
   const [savingPanel, setSavingPanel] = useState<boolean>(false);
   const [savedToast, setSavedToast] = useState<boolean>(false);
@@ -518,7 +521,20 @@ export function SimulationWorkbenchView({
       for (const p of loadedPanels) {
         snaps[p.id] = serializePanelSnapshot(p);
       }
-      setPanels(loadedPanels);
+      const previousSnaps = savedSnapshotsRef.current;
+      const preserveLocalEdits =
+        !cloudProjectContext && previousPanelWorkspace.current === projState.projectId;
+      previousPanelWorkspace.current = projState.projectId;
+      setPanels((previous) => {
+        if (!preserveLocalEdits) return loadedPanels;
+        const previousById = new Map(previous.map((panel) => [panel.id, panel]));
+        // An unrelated catalog or panel addition must not discard unsaved canvas edits.
+        return loadedPanels.map((panel) =>
+          previousSnaps[panel.id] === snaps[panel.id]
+            ? previousById.get(panel.id) ?? panel
+            : panel
+        );
+      });
       setSavedSnapshotsById(snaps);
 
       const pendingNav = pendingUrlNavRef.current;
@@ -557,29 +573,26 @@ export function SimulationWorkbenchView({
     cloudProjectContext,
     contextPanels,
     effectiveProjectId,
+    projState.projectId,
     simStoreState.configRev,
     simStoreState.panels,
     syncNonce,
   ]);
 
-  // Activate panel immediately if ProjectExplorerDock selection points to a simulation panel
+  const dockPanelId = workbenchSelection.kind === 'panel' &&
+    simStoreState.panels.some((p) => p.id === workbenchSelection.panelId)
+    ? workbenchSelection.panelId : null;
+
+  // Apply a new Project Explorer selection once, including externally created panels.
   useEffect(() => {
-    if (cloudProjectContext) return;
-    if (workbenchSelection.kind === 'panel' && workbenchSelection.panelId) {
-      const targetId = workbenchSelection.panelId;
-      const exists =
-        panels.some((p) => p.id === targetId) ||
-        simStoreState.panels.some((p) => p.id === targetId);
-      if (exists) {
-        setActivePanelId(targetId);
-        setSelectedWidgetId(null);
-        setSimPaused(false);
-        setWorkbenchMode('design');
-        setViewState('workbench');
-        syncPanelQueryInUrl(targetId, 'design', true);
-      }
-    }
-  }, [cloudProjectContext, workbenchSelection, panels, simStoreState.panels]);
+    if (cloudProjectContext || !dockPanelId) return;
+    setActivePanelId(dockPanelId);
+    setSelectedWidgetId(null);
+    setSimPaused(false);
+    setWorkbenchMode('design');
+    setViewState('workbench');
+    syncPanelQueryInUrl(dockPanelId, 'design', true);
+  }, [cloudProjectContext, dockPanelId, workbenchSelection]);
 
   // Database catalog entries (Cloud project catalog OR desktop catalog + per-connection bus binding)
   const contextDbEntries = cloudProjectContext?.databases;
@@ -1446,7 +1459,7 @@ export function SimulationWorkbenchView({
             };
           }
 
-          if (w.kind === 'gauge' || w.kind === 'bar' || w.kind === 'slider') {
+          if (w.kind === 'gauge' || w.kind === 'bar' || w.kind === 'slider' || w.kind === 'knob') {
             nextConfig.min = nextBinding.min;
             nextConfig.max = nextBinding.max;
           }

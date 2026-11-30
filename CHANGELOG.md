@@ -7,6 +7,9 @@ release and the app shows this file under **Help → Changelog**.
 ## [Unreleased]
 
 ### Added
+- **Simulation: Gear indicator.** Add a Gear instrument from the palette to show the current gear (P, R, N, D, 1–6 …) as a large letter with the full gear strip beside it. Labels come from the signal's value table, or you can edit them in the Inspector.
+- **Simulation: Digital cockpit gauge.** Choose Digital cockpit in Gauge appearance for a segmented scale, a value marker and a large digital readout. Gauges can also read one OBD-II PID on demand through an armed Diagnostics connection.
+- **Simulation: More gauge designs.** Choose Semicircle for a sweeping arc with a centered readout, or Digital HUD for a large numeric display with a compact scale.
 - **Trace: ASAM MDF4 import.** Open `.mf4` recordings with up to 100,000 raw CAN/CAN FD data frames. Trace preserves recorded bus channels, relative timestamps, frame flags and payloads.
 - **Trace: Open in new window.** Move a Trace session into its own viewer while it records. Close the viewer or choose Return to main window to redock.
 - **Receive/Transmit context menus.** Add or edit TX drafts, copy received frames, add decoded signals to Watch, hide live rows, and edit or delete the TX entry under the pointer.

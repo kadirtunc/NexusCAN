@@ -722,6 +722,9 @@ export const simulationPanelStore = {
     } else if (kind === 'slider' || kind === 'combobox') {
       defaultW = 6;
       defaultH = 2;
+    } else if (kind === 'knob') {
+      defaultW = 4;
+      defaultH = 5;
     }
 
     // Find next available row
@@ -923,7 +926,7 @@ export const simulationPanelStore = {
           label: `${valStr}: ${label}`,
           value: Number(valStr),
         }));
-      } else if (widget.kind === 'enum_badge') {
+      } else if (widget.kind === 'enum_badge' || widget.kind === 'gear') {
         nextConfig.enumMap = sig.enumTable;
       }
     }

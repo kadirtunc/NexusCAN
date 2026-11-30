@@ -3,6 +3,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Lock, Minus, Plus, RotateCcw, ShieldAlert, Zap } from 'lucide-react';
 import { useI18n } from '../../i18n';
+import { diagnosticsStore, useDiagnosticsSelector } from '../../store/diagnosticsStore';
+import { telemetryStore, useTelemetryHeader } from '../../store/telemetryStore';
+import { PID_CATALOG, type PidDefinition } from '../../types/diagnostics';
 import type {
   DatabaseSchemaDto,
   SignalSchemaDto,
@@ -10,6 +13,7 @@ import type {
 import type {
   SimulationLedOperator,
   SimulationSignalBindingDto,
+  SimulationValueScaleDto,
   SimulationWidgetDto,
   SimulationWidgetKind,
 } from '../../types/simulation';
@@ -41,6 +45,7 @@ import {
 } from './textboxCodec';
 import {
   ACCENT_HEX_MAP,
+  DEFAULT_GEAR_MAP,
   enumTableToComboOptions,
   makeSignalBusKey,
   physicalToRawIntAndHex,
@@ -58,6 +63,7 @@ const EMPTY_GROUP_QUICK_KINDS: ReadonlyArray<{
   { kind: 'checkbox', label: '+ CHK' },
   { kind: 'combobox', label: '+ CMB' },
   { kind: 'slider', label: '+ SLD' },
+  { kind: 'knob', label: '+ POT' },
   { kind: 'gauge', label: '+ GAUGE' },
   { kind: 'numeric', label: '+ NUM' },
 ];
@@ -185,29 +191,285 @@ function ReadOnlyCloudLockStrip({ isListenOnly = true }: { isListenOnly?: boolea
   );
 }
 
+function cockpitTrackY(x: number): number {
+  return 27 + Math.max(0, 82 - x) * 0.34;
+}
+
+function cockpitSegment(start: number, end: number): string {
+  const startY = cockpitTrackY(start);
+  const endY = cockpitTrackY(end);
+  return `${start + 4},${startY} ${end + 4},${endY} ${end},${endY + 15} ${start},${startY + 15}`;
+}
+
+function CockpitGaugeView({
+  widget, value, min, span, scale, formatted, unit, status, activeColor,
+}: {
+  widget: SimulationWidgetDto;
+  value: number | null;
+  min: number;
+  span: number;
+  scale: SimulationValueScaleDto;
+  formatted: string;
+  unit: string;
+  status: string;
+  activeColor: string;
+}): React.JSX.Element {
+  const trackStart = 22;
+  const trackWidth = 276;
+  const segmentCount = 20;
+  const segmentWidth = trackWidth / segmentCount;
+  const tickCount = Math.max(2, Math.min(16, widget.config.majorTicks ?? 6));
+  const toX = (n: number) => trackStart + trackWidth * Math.max(0, Math.min(1, (n - min) / span));
+  const valueX = toX(value ?? min);
+  const zeroX = toX(0);
+  const signed = min < 0 && min + span > 0;
+  const fillStart = signed ? Math.min(zeroX, valueX) : trackStart;
+  const fillEnd = signed ? Math.max(zeroX, valueX) : valueX;
+  const labelStride = Math.max(1, Math.ceil(tickCount / 5));
+
+  return (
+    <svg
+      viewBox="0 0 320 122"
+      className="h-full w-full select-none font-mono tabular-nums"
+      role="img"
+      aria-label={`${widget.title}: ${formatted} ${unit}`}
+    >
+      <path d="M8 9H294L312 27V101L295 115H25L8 98Z" fill="var(--bg-canvas)" stroke="var(--border-hairline)" />
+      <path d="M13 91V55L62 17H282" fill="none" stroke="var(--border-strong)" />
+      {Array.from({ length: segmentCount }, (_, index) => {
+        const start = trackStart + index * segmentWidth;
+        const end = start + segmentWidth - (index === segmentCount - 1 ? 0 : 2);
+        const activeStart = Math.max(start, fillStart);
+        const activeEnd = Math.min(end, fillEnd);
+        const zone = resolveSignalZone(min + ((start + end) / 2 - trackStart) * span / trackWidth, scale);
+        const color = zoneColorCss(zone, widget.accentColor);
+        return (
+          <g key={index}>
+            <polygon
+              points={cockpitSegment(start, end)}
+              fill={zone === 'nominal' ? 'var(--border-strong)' : color}
+              opacity={zone === 'nominal' ? 1 : 0.42}
+            />
+            {value !== null && activeStart < activeEnd && (
+              <polygon points={cockpitSegment(activeStart, activeEnd)} fill={color} />
+            )}
+          </g>
+        );
+      })}
+      {Array.from({ length: tickCount + 1 }, (_, index) => {
+        const fraction = index / tickCount;
+        const x = trackStart + trackWidth * fraction;
+        const y = cockpitTrackY(x) + 19;
+        const tickValue = min + span * fraction;
+        const edge = index === 0 || index === tickCount;
+        const label = span >= 20 ? Math.round(tickValue).toString() : Number(tickValue.toPrecision(3)).toString();
+        return (
+          <g key={index} fill="var(--text-muted)">
+            <path d={`M${x} ${y}v4`} stroke="var(--border-strong)" />
+            {(edge || (index % labelStride === 0 && (!signed || Math.abs(x - zeroX) > 22))) && (
+              <text x={x} y={y + 14} textAnchor={index === 0 ? 'start' : index === tickCount ? 'end' : 'middle'} fontSize="10">{label}</text>
+            )}
+          </g>
+        );
+      })}
+      {signed && (
+        <g fill="var(--text-ink)">
+          <path d={`M${zeroX} ${cockpitTrackY(zeroX) + 17}v6`} stroke="var(--text-ink)" />
+          {zeroX - trackStart > 18 && trackStart + trackWidth - zeroX > 18 && (
+            <text x={zeroX} y={cockpitTrackY(zeroX) + 33} textAnchor="middle" fontSize="10">0</text>
+          )}
+        </g>
+      )}
+      {(widget.config.showNeedle ?? true) && value !== null && (
+        <path
+          d={`M${valueX - 5} ${cockpitTrackY(valueX) - 10}h10l-5 7Z`}
+          fill={activeColor}
+        />
+      )}
+      {(widget.config.showDigital ?? true) && (
+        <>
+          <text x="145" y="103" textAnchor="middle" fill="var(--text-ink)" fontSize={Math.min(38, 280 / Math.max(1, formatted.length))} fontWeight="700">{formatted}</text>
+          <text x="292" y="90" textAnchor="end" fill="var(--text-muted)" fontSize="11">{unit}</text>
+          <text x="292" y="103" textAnchor="end" fill={value === null ? 'var(--text-muted)' : activeColor} fontSize="9">{status}</text>
+        </>
+      )}
+    </svg>
+  );
+}
+
+interface GaugeDisplayProps {
+  label: string;
+  formatted: string;
+  unit: string;
+  status: string;
+  activeColor: string;
+  value: number | null;
+  min: number;
+  max: number;
+  position: number;
+  origin: number;
+  majorTicks: number;
+  showMarker: boolean;
+  showDigital: boolean;
+}
+
+function SemicircleGaugeView({
+  label, formatted, unit, status, activeColor, value, min, max, position,
+  origin, majorTicks, showMarker, showDigital,
+}: GaugeDisplayProps): React.JSX.Element {
+  const cx = 120;
+  const cy = 109;
+  const radius = 85;
+  const startAngle = origin * 180 - 90;
+  const valueAngle = position * 180 - 90;
+  const marker = polarPoint(cx, cy, radius, valueAngle);
+  const signed = min < 0 && max > 0;
+  const zero = polarPoint(cx, cy, radius - 13, startAngle);
+
+  return (
+    <svg viewBox="0 0 240 142" className="h-full w-full select-none font-mono tabular-nums" role="img" aria-label={label}>
+      <path
+        d={describeArc(cx, cy, radius, -90, 90)}
+        fill="none"
+        stroke="var(--border-strong)"
+        strokeWidth="14"
+        strokeLinecap="round"
+      />
+      {value !== null && startAngle !== valueAngle && (
+        <path
+          d={describeArc(cx, cy, radius, Math.min(startAngle, valueAngle), Math.max(startAngle, valueAngle))}
+          fill="none"
+          stroke={activeColor}
+          strokeWidth="14"
+          strokeLinecap="round"
+        />
+      )}
+      {Array.from({ length: majorTicks + 1 }, (_, index) => {
+        const angle = index * 180 / majorTicks - 90;
+        const inner = polarPoint(cx, cy, radius + 11, angle);
+        const outer = polarPoint(cx, cy, radius + 16, angle);
+        return <line key={index} x1={inner.x} y1={inner.y} x2={outer.x} y2={outer.y} stroke="var(--text-muted)" />;
+      })}
+      {signed && <circle cx={zero.x} cy={zero.y} r="2" fill="var(--text-muted)" />}
+      {showMarker && value !== null && (
+        <circle cx={marker.x} cy={marker.y} r="5" fill="var(--text-ink)" stroke="var(--bg-canvas)" strokeWidth="2" />
+      )}
+      {showDigital && (
+        <>
+          <text x={cx} y="88" textAnchor="middle" fill="var(--text-ink)" fontSize={Math.min(34, 198 / formatted.length)} fontWeight="700">{formatted}</text>
+          <text x={cx} y="105" textAnchor="middle" fill="var(--text-muted)" fontSize="11">{unit}</text>
+          <text x={cx} y="128" textAnchor="middle" fill={value === null ? 'var(--text-muted)' : activeColor} fontSize="10">{status}</text>
+        </>
+      )}
+      <text x="35" y="130" textAnchor="middle" fill="var(--text-muted)" fontSize="10">{Number(min.toPrecision(5))}</text>
+      <text x="205" y="130" textAnchor="middle" fill="var(--text-muted)" fontSize="10">{Number(max.toPrecision(5))}</text>
+    </svg>
+  );
+}
+
+function HudGaugeView({
+  label, formatted, unit, status, activeColor, value, min, max, position,
+  origin, majorTicks, showMarker, showDigital,
+}: GaugeDisplayProps): React.JSX.Element {
+  const scaleStart = 23;
+  const scaleWidth = 254;
+  const valueX = scaleStart + position * scaleWidth;
+  const originX = scaleStart + origin * scaleWidth;
+
+  return (
+    <svg viewBox="0 0 300 144" className="h-full w-full select-none font-mono tabular-nums" role="img" aria-label={label}>
+      <rect x="12" y="9" width="276" height="124" rx="3" fill="var(--bg-canvas)" stroke="var(--border-hairline)" />
+      <path d="M12 30V9h21M267 9h21v21" fill="none" stroke={value === null ? 'var(--border-strong)' : activeColor} strokeWidth="2" />
+      {showDigital && (
+        <>
+          <text x="23" y="72" fill="var(--text-ink)" fontSize={Math.min(62, 300 / formatted.length)} fontWeight="700">{formatted}</text>
+          <text x="277" y="31" textAnchor="end" fill={value === null ? 'var(--text-muted)' : activeColor} fontSize="10">{status}</text>
+          <text x="277" y="72" textAnchor="end" fill="var(--text-muted)" fontSize="12">{unit}</text>
+        </>
+      )}
+      <rect x={scaleStart} y="96" width={scaleWidth} height="3" fill="var(--border-strong)" />
+      {value !== null && (
+        <rect x={Math.min(valueX, originX)} y="96" width={Math.abs(valueX - originX)} height="3" fill={activeColor} />
+      )}
+      {Array.from({ length: majorTicks + 1 }, (_, index) => {
+        const x = scaleStart + index * scaleWidth / majorTicks;
+        return <path key={index} d={`M${x} 101v4`} stroke="var(--border-strong)" />;
+      })}
+      {min < 0 && max > 0 && <path d={`M${originX} 101v7`} stroke="var(--text-muted)" />}
+      {showMarker && value !== null && <path d={`M${valueX - 4} 87h8l-4 7Z`} fill={activeColor} />}
+      <text x={scaleStart} y="121" fill="var(--text-muted)" fontSize="11">{Number(min.toPrecision(5))}</text>
+      <text x={scaleStart + scaleWidth} y="121" textAnchor="end" fill="var(--text-muted)" fontSize="11">{Number(max.toPrecision(5))}</text>
+    </svg>
+  );
+}
+
 function GaugeWidgetView({
   widget,
   value,
+  pid,
 }: {
   widget: SimulationWidgetDto;
-  value: number;
+  value: number | null;
+  pid?: PidDefinition;
 }): React.JSX.Element {
   const { t } = useI18n();
-  const min = widget.config.min ?? widget.binding?.min ?? 0;
-  const max = widget.config.max ?? widget.binding?.max ?? 100;
+  const scale = pid ? widget.config.gaugeObdScale ?? {} : widget.config;
+  const min = scale.min ?? (pid ? pid.min : widget.binding?.min ?? 0);
+  const max = scale.max ?? (pid ? pid.max : widget.binding?.max ?? 100);
   const safeSpan = Math.max(1e-6, max - min);
-  const norm = Math.max(0, Math.min(1, (value - min) / safeSpan));
-  const valueAngle = -120 + norm * 240;
-
   const majorTicks = Math.max(2, Math.min(16, widget.config.majorTicks ?? 6));
   const showNeedle = widget.config.showNeedle ?? true;
   const showDigital = widget.config.showDigital ?? true;
   const decimals = widget.binding?.decimals ?? 1;
-  const unit = widget.binding?.unit ?? '';
+  const unit = pid?.unit ?? widget.binding?.unit ?? '';
+  const formatted = value === null ? '—' : pid ? pid.formatValue(value) : value.toFixed(decimals);
 
-  const zone = resolveSignalZone(value, widget.config);
+  const zone = resolveSignalZone(value ?? min, scale);
   const activeColor = zoneColorCss(zone, widget.accentColor);
 
+  const status = value === null ? '—' : zone === 'critical'
+    ? t('simWdg.status.crit')
+    : zone === 'warning' ? t('simWdg.status.warn') : t('simWdg.status.nom');
+
+  if (widget.config.gaugeAppearance === 'cockpit') {
+    return (
+      <CockpitGaugeView
+        widget={widget}
+        value={value}
+        min={min}
+        span={safeSpan}
+        scale={scale}
+        formatted={formatted}
+        unit={unit}
+        status={status}
+        activeColor={activeColor}
+      />
+    );
+  }
+
+  const norm = Math.max(0, Math.min(1, ((value ?? min) - min) / safeSpan));
+  if (widget.config.gaugeAppearance === 'semicircle' || widget.config.gaugeAppearance === 'hud') {
+    const Display = widget.config.gaugeAppearance === 'semicircle' ? SemicircleGaugeView : HudGaugeView;
+    return (
+      <Display
+        label={`${widget.title}: ${formatted} ${unit}`}
+        formatted={formatted}
+        unit={unit}
+        status={status}
+        activeColor={activeColor}
+        value={value}
+        min={min}
+        max={max}
+        position={norm}
+        origin={min < 0 && max > 0 ? -min / safeSpan : 0}
+        majorTicks={majorTicks}
+        showMarker={showNeedle}
+        showDigital={showDigital}
+      />
+    );
+  }
+
+  const valueAngle = -120 + norm * 240;
   const cx = 110;
   const cy = 104;
   const rTrack = 70;
@@ -223,54 +485,54 @@ function GaugeWidgetView({
     <div className="flex h-full w-full min-h-0 flex-col items-center justify-center p-1.5">
       <svg
         viewBox="0 0 220 168"
-        className="h-full w-full max-h-[220px] select-none"
+        className="h-full w-full max-h-[220px] select-none font-mono tabular-nums"
         role="img"
-        aria-label={`${widget.title}: ${value.toFixed(decimals)} ${unit}`}
+        aria-label={`${widget.title}: ${formatted} ${unit}`}
       >
         {/* Threshold zone outer segments */}
-        {typeof widget.config.critLow === 'number' &&
-          widget.config.critLow > min && (
+        {typeof scale.critLow === 'number' &&
+          scale.critLow > min && (
             <path
-              d={describeArc(cx, cy, rZone, -120, valToAngle(widget.config.critLow))}
+              d={describeArc(cx, cy, rZone, -120, valToAngle(scale.critLow))}
               fill="none"
               stroke="var(--status-critical)"
               strokeWidth="3"
             />
           )}
-        {typeof widget.config.warnLow === 'number' &&
-          widget.config.warnLow > (widget.config.critLow ?? min) && (
+        {typeof scale.warnLow === 'number' &&
+          scale.warnLow > (scale.critLow ?? min) && (
             <path
               d={describeArc(
                 cx,
                 cy,
                 rZone,
-                valToAngle(widget.config.critLow ?? min),
-                valToAngle(widget.config.warnLow)
+                valToAngle(scale.critLow ?? min),
+                valToAngle(scale.warnLow)
               )}
               fill="none"
               stroke="var(--status-warn)"
               strokeWidth="3"
             />
           )}
-        {typeof widget.config.warnHigh === 'number' &&
-          widget.config.warnHigh < (widget.config.critHigh ?? max) && (
+        {typeof scale.warnHigh === 'number' &&
+          scale.warnHigh < (scale.critHigh ?? max) && (
             <path
               d={describeArc(
                 cx,
                 cy,
                 rZone,
-                valToAngle(widget.config.warnHigh),
-                valToAngle(widget.config.critHigh ?? max)
+                valToAngle(scale.warnHigh),
+                valToAngle(scale.critHigh ?? max)
               )}
               fill="none"
               stroke="var(--status-warn)"
               strokeWidth="3"
             />
           )}
-        {typeof widget.config.critHigh === 'number' &&
-          widget.config.critHigh < max && (
+        {typeof scale.critHigh === 'number' &&
+          scale.critHigh < max && (
             <path
-              d={describeArc(cx, cy, rZone, valToAngle(widget.config.critHigh), 120)}
+              d={describeArc(cx, cy, rZone, valToAngle(scale.critHigh), 120)}
               fill="none"
               stroke="var(--status-critical)"
               strokeWidth="3"
@@ -286,7 +548,7 @@ function GaugeWidgetView({
         />
 
         {/* Active value arc */}
-        {norm > 0.002 && (
+        {value !== null && norm > 0.002 && (
           <path
             d={describeArc(cx, cy, rTrack, -120, valueAngle)}
             fill="none"
@@ -357,7 +619,7 @@ function GaugeWidgetView({
         })}
 
         {/* Precision needle */}
-        {showNeedle && (
+        {showNeedle && value !== null && (
           <g>
             <line
               x1={needleTail.x}
@@ -400,7 +662,7 @@ function GaugeWidgetView({
               fontWeight="700"
               fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
             >
-              {value.toFixed(decimals)}
+              {formatted}
             </text>
             <text
               x={cx}
@@ -411,15 +673,100 @@ function GaugeWidgetView({
               fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
             >
               {unit ? `${unit} · ` : ''}
-              {zone === 'critical'
-                ? t('simWdg.status.crit')
-                : zone === 'warning'
-                  ? t('simWdg.status.warn')
-                  : t('simWdg.status.nom')}
+              {status}
             </text>
           </g>
         )}
       </svg>
+    </div>
+  );
+}
+
+function ObdGaugeWidgetView({
+  widget,
+  pid,
+  canRead,
+}: {
+  widget: SimulationWidgetDto;
+  pid: PidDefinition;
+  canRead: boolean;
+}): React.JSX.Element {
+  const { t } = useI18n();
+  const config = useDiagnosticsSelector((state) => state.session.config);
+  const connected = useDiagnosticsSelector((state) => state.session.connected);
+  const activeTabId = useDiagnosticsSelector((state) => state.activeTabId);
+  const mockMode = useDiagnosticsSelector((state) => state.mockMode);
+  const { buses, txPanicLatched } = useTelemetryHeader();
+  const [reading, setReading] = useState(false);
+  const [result, setResult] = useState<{ value: number | null } | null>(null);
+  const pending = useRef<symbol | null>(null);
+  const canRequest =
+    canRead && connected && !mockMode && !txPanicLatched &&
+    buses.some((bus) => bus.busId === config.busId && bus.connected && !bus.listenOnly && bus.txArmed);
+
+  useEffect(() => {
+    setResult(null);
+    setReading(false);
+    return () => {
+      pending.current = null;
+    };
+  }, [activeTabId, config, canRequest]);
+
+  async function readPid(): Promise<void> {
+    const state = diagnosticsStore.getState();
+    const header = telemetryStore.getHeaderSlice();
+    if (pending.current || !canRequest || state.activeTabId !== activeTabId ||
+        state.session.config !== config || !state.session.connected || state.mockMode || header.txPanicLatched ||
+        !header.buses.some((bus) => bus.busId === state.session.config.busId && bus.connected && !bus.listenOnly && bus.txArmed)) return;
+    const request = Symbol();
+    pending.current = request;
+    setReading(true);
+    setResult(null);
+    try {
+      const exchange = await diagnosticsStore.sendUds(0x01, null, [pid.pid], 'physical', 'panel');
+      const response = exchange?.response;
+      const raw = response?.raw;
+      const value = response?.positive && raw && raw[0] === 0x41 && raw[1] === pid.pid && raw.length >= 2 + pid.bytes
+        ? pid.formula(raw.slice(2, 2 + pid.bytes))
+        : null;
+      if (pending.current === request) {
+        setResult({ value: value !== null && Number.isFinite(value) ? value : null });
+      }
+    } catch {
+      if (pending.current === request) setResult({ value: null });
+    } finally {
+      if (pending.current === request) {
+        pending.current = null;
+        setReading(false);
+      }
+    }
+  }
+
+  const sample = canRequest ? result : null;
+  return (
+    <div className="flex h-full min-h-0 flex-col items-center">
+      <div className="w-full min-h-0 flex-1">
+        <GaugeWidgetView widget={widget} value={sample?.value ?? null} pid={pid} />
+      </div>
+      <div className="flex flex-wrap items-center justify-center gap-x-2 px-1 pb-1 text-center text-xs text-muted">
+        {canRead && (
+          <button
+            type="button"
+            disabled={!canRequest || reading}
+            onClick={() => void readPid()}
+            className="rounded border border-hairline bg-surface px-2 py-0.5 text-ink disabled:opacity-50"
+          >
+            {t('simWdg.obd.read')}
+          </button>
+        )}
+        <span role="status" className={!canRead ? 'font-mono tabular-nums' : undefined}>
+          {reading ? t('simWdg.obd.reading')
+            : !canRead ? `OBD-II · 0x${pid.pid.toString(16).toUpperCase().padStart(2, '0')}`
+            : !canRequest ? t('simWdg.obd.arm')
+            : sample?.value === null ? t('simWdg.obd.failed')
+            : sample ? t('simWdg.obd.sample') : t('simWdg.obd.waiting')}
+        </span>
+      </div>
     </div>
   );
 }
@@ -819,6 +1166,107 @@ function EnumBadgeWidgetView({
           })}
         </div>
       )}
+    </div>
+  );
+}
+
+function gearGlyphFontSize(label: string): number {
+  const len = label.length;
+  if (len <= 1) return 66;
+  if (len === 2) return 50;
+  if (len === 3) return 38;
+  return 26;
+}
+
+function GearIndicatorWidgetView({
+  widget,
+  value,
+  schemaSig,
+}: {
+  widget: SimulationWidgetDto;
+  value: number;
+  schemaSig: SignalSchemaDto | null;
+}): React.JSX.Element {
+  const intKey = Math.round(value);
+  const gears = useMemo<ReadonlyArray<{ key: number; label: string }>>(() => {
+    const merged: Record<string, string> = {
+      ...(schemaSig?.enumTable ?? {}),
+      ...(widget.config.enumMap ?? {}),
+    };
+    const source = Object.keys(merged).length > 0 ? merged : DEFAULT_GEAR_MAP;
+    return Object.entries(source)
+      .map(([k, label]) => ({ key: Number(k), label }))
+      .filter((entry) => Number.isFinite(entry.key))
+      .sort((a, b) => a.key - b.key);
+  }, [schemaSig?.enumTable, widget.config.enumMap]);
+
+  const active = gears.find((g) => g.key === intKey) ?? null;
+  const accentHex = ACCENT_HEX_MAP[widget.accentColor];
+  const glyph = active ? active.label : String(intKey);
+
+  return (
+    <div className="flex h-full w-full min-h-0 items-center gap-2.5 p-2.5 font-mono tabular-nums">
+      <svg
+        viewBox="0 0 100 100"
+        className="h-full max-h-full min-h-0 shrink-0 aspect-square"
+        role="img"
+        aria-label={glyph}
+      >
+        <rect
+          x="2"
+          y="2"
+          width="96"
+          height="96"
+          rx="3"
+          style={{
+            fill: active ? `${accentHex}1A` : 'var(--bg-canvas)',
+            stroke: active ? accentHex : 'var(--border-strong)',
+          }}
+          strokeWidth="3"
+        />
+        <text
+          x="50"
+          y="52"
+          textAnchor="middle"
+          dominantBaseline="central"
+          fontWeight="700"
+          fontSize={gearGlyphFontSize(glyph)}
+          style={{ fill: active ? accentHex : 'var(--text-muted)' }}
+          fontFamily="inherit"
+        >
+          {glyph}
+        </text>
+      </svg>
+
+      <div className="flex min-w-0 flex-1 flex-col justify-center gap-1.5">
+        <div className="flex flex-wrap gap-1">
+          {gears.map((g) => {
+            const isActive = g.key === intKey;
+            return (
+              <span
+                key={g.key}
+                className={`inline-flex h-5 min-w-5 items-center justify-center rounded-[2px] border px-1 text-[10px] font-bold uppercase ${
+                  isActive ? '' : 'border-hairline bg-canvas text-subtle'
+                }`}
+                style={
+                  isActive
+                    ? {
+                        backgroundColor: `${accentHex}26`,
+                        borderColor: accentHex,
+                        color: accentHex,
+                      }
+                    : undefined
+                }
+              >
+                {g.label}
+              </span>
+            );
+          })}
+        </div>
+        <span className="text-[9px] text-muted">
+          {intKey} · 0x{(intKey >>> 0).toString(16).toUpperCase().padStart(2, '0')}
+        </span>
+      </div>
     </div>
   );
 }
@@ -1547,6 +1995,177 @@ function SliderWidgetView({
   );
 }
 
+const KNOB_SWEEP_DEG = 135; // -135° .. +135° (270° travel, like a volume pot)
+const KNOB_RADIUS = 38;
+
+function knobPoint(angleDeg: number, r: number): { x: number; y: number } {
+  const rad = (angleDeg * Math.PI) / 180;
+  return { x: 50 + r * Math.sin(rad), y: 50 - r * Math.cos(rad) };
+}
+
+function knobArc(fromDeg: number, toDeg: number, r: number): string {
+  const a = knobPoint(fromDeg, r);
+  const b = knobPoint(toDeg, r);
+  const large = toDeg - fromDeg > 180 ? 1 : 0;
+  return `M ${a.x.toFixed(2)} ${a.y.toFixed(2)} A ${r} ${r} 0 ${large} 1 ${b.x.toFixed(2)} ${b.y.toFixed(2)}`;
+}
+
+function KnobWidgetView({
+  widget,
+  value,
+  canStimulate,
+  isLiveBridgeReadOnly,
+  onWrite,
+}: {
+  widget: SimulationWidgetDto;
+  value: number;
+  canStimulate: boolean;
+  isLiveBridgeReadOnly: boolean;
+  onWrite: (nextVal: number) => void;
+}): React.JSX.Element {
+  const min = widget.config.min ?? widget.binding?.min ?? 0;
+  const max = widget.config.max ?? widget.binding?.max ?? 100;
+  const span = max - min;
+  const step = widget.config.step && widget.config.step > 0 ? widget.config.step : 1;
+  const decimals = widget.binding?.decimals ?? 1;
+  const unit = widget.binding?.unit ?? '';
+  const accentHex = ACCENT_HEX_MAP[widget.accentColor];
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const draggingRef = useRef(false);
+
+  const normalize = (v: number): number =>
+    span > 0 ? Math.max(0, Math.min(1, (v - min) / span)) : 0;
+
+  const snap = (v: number): number => {
+    const stepped = min + Math.round((v - min) / step) * step;
+    const clamped = Math.max(min, Math.min(max, stepped));
+    return Number(clamped.toFixed(Math.max(decimals, 3)));
+  };
+
+  const frac = normalize(value);
+  const angle = -KNOB_SWEEP_DEG + frac * 2 * KNOB_SWEEP_DEG;
+
+  const writeFromPointer = (clientX: number, clientY: number): void => {
+    const el = svgRef.current;
+    if (!el || span <= 0) return;
+    const rect = el.getBoundingClientRect();
+    const dx = clientX - (rect.left + rect.width / 2);
+    const dy = clientY - (rect.top + rect.height / 2);
+    if (dx === 0 && dy === 0) return;
+    // 0° = straight up, clockwise positive, range (-180, 180]
+    let deg = (Math.atan2(dx, -dy) * 180) / Math.PI;
+    // Dead zone at the bottom snaps to the nearest end stop
+    if (deg > KNOB_SWEEP_DEG) deg = KNOB_SWEEP_DEG;
+    if (deg < -KNOB_SWEEP_DEG) deg = -KNOB_SWEEP_DEG;
+    const next = snap(min + ((deg + KNOB_SWEEP_DEG) / (2 * KNOB_SWEEP_DEG)) * span);
+    if (next !== value) onWrite(next);
+  };
+
+  const nudge = (dir: 1 | -1, mult: number): void => {
+    onWrite(snap(value + dir * step * mult));
+  };
+
+  const track = knobArc(-KNOB_SWEEP_DEG, KNOB_SWEEP_DEG, KNOB_RADIUS);
+  const active = frac > 0 ? knobArc(-KNOB_SWEEP_DEG, angle, KNOB_RADIUS) : null;
+  const tip = knobPoint(angle, KNOB_RADIUS - 6);
+  const tipIn = knobPoint(angle, KNOB_RADIUS - 22);
+
+  return (
+    <div className="flex h-full w-full min-h-0 flex-col items-center justify-between gap-1 p-2 font-mono tabular-nums">
+      <svg
+        ref={svgRef}
+        viewBox="0 0 100 100"
+        role="slider"
+        tabIndex={canStimulate ? 0 : -1}
+        aria-label={widget.title}
+        aria-valuemin={min}
+        aria-valuemax={max}
+        aria-valuenow={Number(value.toFixed(decimals))}
+        aria-disabled={!canStimulate}
+        className={`min-h-0 w-full flex-1 touch-none select-none ${
+          canStimulate ? 'cursor-grab active:cursor-grabbing' : 'cursor-not-allowed opacity-60'
+        }`}
+        onPointerDown={(e) => {
+          if (!canStimulate) return;
+          draggingRef.current = true;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          writeFromPointer(e.clientX, e.clientY);
+        }}
+        onPointerMove={(e) => {
+          if (!draggingRef.current || !canStimulate) return;
+          writeFromPointer(e.clientX, e.clientY);
+        }}
+        onPointerUp={(e) => {
+          draggingRef.current = false;
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        }}
+        onPointerCancel={() => {
+          draggingRef.current = false;
+        }}
+        onWheel={(e) => {
+          if (!canStimulate) return;
+          nudge(e.deltaY < 0 ? 1 : -1, e.shiftKey ? 10 : 1);
+        }}
+        onDoubleClick={() => {
+          if (canStimulate) onWrite(snap(min));
+        }}
+        onKeyDown={(e) => {
+          if (!canStimulate) return;
+          const mult = e.shiftKey ? 10 : 1;
+          if (e.key === 'ArrowUp' || e.key === 'ArrowRight') {
+            e.preventDefault();
+            nudge(1, mult);
+          } else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') {
+            e.preventDefault();
+            nudge(-1, mult);
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            onWrite(snap(min));
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            onWrite(snap(max));
+          }
+        }}
+      >
+        <path d={track} fill="none" stroke="var(--border-strong)" strokeWidth={5} strokeLinecap="round" />
+        {active && (
+          <path d={active} fill="none" stroke={accentHex} strokeWidth={5} strokeLinecap="round" />
+        )}
+        <circle cx={50} cy={50} r={KNOB_RADIUS - 10} fill="var(--bg-elevated)" stroke="var(--border-hairline)" strokeWidth={1.5} />
+        <line
+          x1={tipIn.x}
+          y1={tipIn.y}
+          x2={tip.x}
+          y2={tip.y}
+          stroke={accentHex}
+          strokeWidth={3.5}
+          strokeLinecap="round"
+        />
+        <text
+          x={50}
+          y={54}
+          textAnchor="middle"
+          className="fill-current text-ink"
+          style={{ fontSize: 11, fontWeight: 700 }}
+        >
+          {value.toFixed(decimals)}
+        </text>
+      </svg>
+
+      <div className="flex w-full items-center justify-between gap-1 text-[9px] text-muted">
+        <span>
+          {min}
+          {unit && ` ${unit}`} .. {max}
+          {unit && ` ${unit}`}
+        </span>
+        {isLiveBridgeReadOnly && <ReadOnlyCloudLockStrip />}
+      </div>
+    </div>
+  );
+}
+
 function SimTextboxWidget({
   widget,
   runtimeBus,
@@ -1721,7 +2340,10 @@ export function SimulationWidgetBody({
   onQuickAddToGroup,
 }: SimulationWidgetBodyProps): React.JSX.Element {
   const { t } = useI18n();
-  const signalKey = widget.binding
+  const obdPid = widget.kind === 'gauge' && !onStimulus
+    ? PID_CATALOG.find((entry) => entry.pid === widget.config.gaugeObdPid)
+    : undefined;
+  const signalKey = !obdPid && widget.binding
     ? makeSignalBusKey(widget.binding.messageKey, widget.binding.signalName)
     : null;
   const fallbackVal =
@@ -1830,7 +2452,9 @@ export function SimulationWidgetBody({
 
   switch (widget.kind) {
     case 'gauge':
-      return <GaugeWidgetView widget={widget} value={liveValue} />;
+      return obdPid
+        ? <ObdGaugeWidgetView key={obdPid.pid} widget={widget} pid={obdPid} canRead={isRunMode && telemetrySource === 'live_bridge'} />
+        : <GaugeWidgetView widget={widget} value={liveValue} />;
     case 'bar':
       return (
         <BarWidgetView
@@ -1855,6 +2479,14 @@ export function SimulationWidgetBody({
     case 'enum_badge':
       return (
         <EnumBadgeWidgetView
+          widget={widget}
+          value={liveValue}
+          schemaSig={schemaSig}
+        />
+      );
+    case 'gear':
+      return (
+        <GearIndicatorWidgetView
           widget={widget}
           value={liveValue}
           schemaSig={schemaSig}
@@ -1896,6 +2528,16 @@ export function SimulationWidgetBody({
     case 'slider':
       return (
         <SliderWidgetView
+          widget={widget}
+          value={liveValue}
+          canStimulate={canStimulate}
+          isLiveBridgeReadOnly={isLiveBridgeReadOnly}
+          onWrite={(v) => handleWriteStimulus(v)}
+        />
+      );
+    case 'knob':
+      return (
+        <KnobWidgetView
           widget={widget}
           value={liveValue}
           canStimulate={canStimulate}
