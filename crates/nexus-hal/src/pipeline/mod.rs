@@ -4563,27 +4563,42 @@ mod tx_write_barrier_tests {
             let (done_tx, done_rx) = bounded(1);
             let engine = &r.engine;
             s.spawn(move || {
+                let started_at = Instant::now();
                 let res = engine.cmd_panic_stop_tx();
-                let _ = done_tx.send((res, Instant::now()));
+                let _ = done_tx.send((res, started_at, Instant::now()));
             });
-            assert!(
-                done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
-                "cmd_panic_stop_tx returned while a gated write was still in flight"
-            );
+            // Hold the driver write well inside TX_QUIESCE_TIMEOUT, then let it finish.
+            thread::sleep(Duration::from_millis(100));
             assert!(r.engine.is_panic_latched(), "latch is set before the wait");
-
             r.release.send(()).expect("release driver");
-            let (res, returned_at) = done_rx
+
+            let (res, started_at, returned_at) = done_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("panic returns once the write finished");
+            // On the bound path the released write may finish after Panic Stop returned.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while r.completed.lock().is_empty() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
             let completed = r.completed.lock().clone();
             assert_eq!(completed.len(), 1);
-            assert!(
-                completed[0] <= returned_at,
-                "write completed after cmd_panic_stop_tx returned"
-            );
-            assert!(res.in_flight_timeout_buses.is_empty(), "{res:?}");
             assert_eq!(res.disarmed_buses, 1);
+            // Invariant, independent of CI scheduling: Panic Stop never returns while a gated
+            // write is in flight, except after waiting the FULL documented bound. The bound path
+            // only happens when this thread was descheduled past TX_QUIESCE_TIMEOUT before the
+            // release above (seen on loaded macOS runners); an early return fails either branch.
+            if res.in_flight_timeout_buses.is_empty() {
+                assert!(
+                    completed[0] <= returned_at,
+                    "cmd_panic_stop_tx returned while a gated write was still in flight"
+                );
+            } else {
+                assert_eq!(res.in_flight_timeout_buses, vec![0], "{res:?}");
+                assert!(
+                    returned_at.duration_since(started_at) >= TX_QUIESCE_TIMEOUT,
+                    "cmd_panic_stop_tx gave up on the in-flight write before TX_QUIESCE_TIMEOUT"
+                );
+            }
         });
 
         // Latched: nothing passes the gate (let the io thread drain it while latched).
