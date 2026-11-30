@@ -27,7 +27,7 @@ std = []
 # serde derives on public value types (works in no_std).
 serde = ["dep:serde"]
 # Blocking REST + WSS client (contract §3.3).
-blocking = ["std", "dep:rustls", "dep:rustls-pki-types", "dep:tungstenite", "dep:bytes", "dep:thiserror", "dep:serde", "dep:serde_json"]
+blocking = ["std", "dep:rustls", "dep:rustls-pki-types", "dep:tungstenite", "dep:rustix", "dep:bytes", "dep:thiserror", "dep:serde", "dep:serde_json"]
 # Development only: exposes `Device::connect_with_root` (trust an extra root CA, e.g. the
 # `cansub-sim` run-time root) without pulling in the emulator. Never enable in shipping builds.
 dev-root = ["blocking"]
@@ -50,6 +50,9 @@ rustls-pki-types = { workspace = true, optional = true }
 # so no tungstenite TLS feature (`rustls-tls-native-roots` is explicitly forbidden, §3.5).
 tungstenite = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
+# Safe `poll(2)` / `WSAPoll` readiness wait for the non-blocking channel WebSocket (keeps
+# `forbid(unsafe_code)`). Already in the workspace Cargo.lock; no SO_RCVTIMEO polling (os error 997 on Windows).
+rustix = { version = "1.1", default-features = false, features = ["event", "std"], optional = true }
 mdns-sd = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 

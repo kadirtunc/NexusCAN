@@ -46,6 +46,9 @@ release and the app shows this file under **Help → Changelog**.
 - **Connections: CANsub profiles.** Select CSS Electronics CANsub in the Connection Profile Editor and save a discovered or manually probed channel.
 - **DBC editor: false bit-overlap warnings.** Multiplexed signals on different pages that share bits are no longer
   flagged as overlapping.
+- **CANsub: no more false "Physical adapter lost" under high bus load.** A slowly answering device status
+  endpoint no longer drops the connection while frames keep arriving; disconnect messages now include the cause.
+- **CANsub on Windows** no longer disconnects with "os error 997" under sustained traffic.
 
 ## [0.1.0 build 38] — 2026-11-21
 

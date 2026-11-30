@@ -550,3 +550,169 @@ fn ui_bitrate_matrix_vs_driver_timing() {
     assert!(cansub::timing::fd_timing(500_000, 2_000_000, 800).is_some());
     assert!(cansub::timing::nominal_timing(500_000, 800).is_some());
 }
+
+/// Field bug (CSS, real CANsub, ~2 200 fps @ 500 kbit/s): the device's HTTP/TLS server slows down
+/// while it streams, every `GET /api/can/{ch}` status poll exceeds the 3 s client timeout, and the
+/// channel used to be declared `Disconnected` ("Physical adapter lost") after two failed polls
+/// although the WebSocket kept delivering every frame. The WebSocket is the liveness authority.
+const SLOW_REST: Duration = Duration::from_millis(4_000);
+const FIELD_FPS: u32 = 2_200;
+
+fn slow_rest_sim(source: SimSource) -> SimHandle {
+    sim_with(
+        2,
+        source,
+        SimChaos {
+            rest_delay: Some(SLOW_REST),
+            ..SimChaos::default()
+        },
+    )
+}
+
+fn field_cfg() -> ChannelConfigDto {
+    ChannelConfigDto {
+        bitrate: 500_000,
+        ..ChannelConfigDto::default()
+    }
+}
+
+#[test]
+fn slow_status_rest_while_ws_streams_is_not_a_disconnect() {
+    let s = slow_rest_sim(SimSource::Mock { fps: FIELD_FPS });
+    let drv = driver(&s);
+    let mut ch = open(&drv, &s, 1, &field_cfg());
+    let mut buf = [RawCanFrame::zeroed(); 256];
+    let mut g = Gaps::default();
+    // `CANSUB_SOAK_SECS` lengthens the run (soak test, e.g. 180).
+    let secs = std::env::var("CANSUB_SOAK_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(secs) {
+        let n = match ch.recv_batch(&mut buf, 5) {
+            Ok(n) => n,
+            Err(e) => panic!(
+                "recv_batch failed after {:?}: {e} (reason: {:?})",
+                t0.elapsed(),
+                ch.disconnect_reason()
+            ),
+        };
+        for f in &buf[..n] {
+            assert!(!f.is_error(), "unexpected error frame");
+            g.feed(usize::from(f.dlc), f.is_rtr(), &f.data);
+        }
+        let st = ch.health().state;
+        assert_ne!(
+            st,
+            BusState::Disconnected,
+            "false disconnect after {:?} while the WebSocket streams ({} frames received, reason: {:?})",
+            t0.elapsed(),
+            g.received,
+            ch.disconnect_reason()
+        );
+    }
+    let polls = count(&s.log(), "GET", "/api/can/1");
+    eprintln!(
+        "slow REST: received {} missing {} status polls {polls}",
+        g.received, g.missing
+    );
+    // The chaos really ran: ≥ 2 status polls hit the stalled endpoint (each times out at 3 s).
+    assert!(polls >= 2, "only {polls} status polls reached the sim");
+    assert!(
+        g.received > u64::from(FIELD_FPS) * 10,
+        "too few frames: {g:?}"
+    );
+    assert_eq!(g.missing, 0, "sequence gaps: {g:?}");
+    assert_eq!(ch.driver_dropped_frames(), 0);
+    assert_eq!(ch.disconnect_reason(), None);
+    ch.close().unwrap();
+}
+
+/// Inverse: REST failing AND the WebSocket silent (hung device / network black hole) must still be
+/// reported as `Disconnected` within a bounded time after the last WebSocket data.
+#[test]
+fn slow_status_rest_and_silent_ws_is_a_disconnect() {
+    let s = slow_rest_sim(SimSource::Mock { fps: FIELD_FPS });
+    let drv = driver(&s);
+    let mut ch = open(&drv, &s, 1, &field_cfg());
+    let mut buf = [RawCanFrame::zeroed(); 256];
+    // Stream long enough that ≥ 2 status polls have already timed out (t ≈ 3 s and ≈ 7 s).
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(7_500) {
+        let _ = ch.recv_batch(&mut buf, 5);
+    }
+    s.set_ws_stalled(1, true);
+    let stalled_at = Instant::now();
+    let deadline = stalled_at + Duration::from_secs(8);
+    let detected = loop {
+        // Ok(0) (timeout) or Err(ChannelClosed) are both fine here; the health flag is the verdict.
+        let _ = ch.recv_batch(&mut buf, 5);
+        if ch.health().state == BusState::Disconnected {
+            break Some(stalled_at.elapsed());
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+    };
+    let took = detected.expect("hung device never reported Disconnected");
+    eprintln!("hung device detected after {took:?}");
+    assert!(
+        took <= Duration::from_millis(5_500),
+        "detection took {took:?}"
+    );
+    let reason = ch
+        .disconnect_reason()
+        .expect("disconnect must carry a reason");
+    eprintln!("reason: {reason}");
+    assert!(
+        reason.contains("REST status poll failed") && reason.contains("no WebSocket data"),
+        "{reason}"
+    );
+    let _ = ch.close();
+}
+
+/// Pipeline level: a hung CANsub (slow REST + silent WebSocket) is reaped and the
+/// `bus.hot_unplugged` details carry the driver's cause instead of a bare "adapter lost".
+#[test]
+fn hung_device_hot_unplug_log_carries_cause() {
+    let s = slow_rest_sim(SimSource::Mock { fps: FIELD_FPS });
+    let engine = pipeline_with(&s);
+    engine
+        .cmd_connect_bus(
+            format!("cansub:{ID}@1"),
+            ChannelConfigDto {
+                bus_id: 0,
+                network_host: Some(host(&s)),
+                ..field_cfg()
+            },
+        )
+        .expect("connect cansub bus");
+    // ≥ 2 status polls time out while frames flow: the bus must stay up.
+    std::thread::sleep(Duration::from_millis(7_500));
+    let lost = |e: &nexus_hal::dto::DebugEventDto| e.action == "bus.hot_unplugged";
+    assert!(
+        !engine.snapshot_debug_events().events.iter().any(lost),
+        "bus reaped while the WebSocket was streaming"
+    );
+    s.set_ws_stalled(1, true);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let details = loop {
+        engine.reap_dead_buses();
+        if let Some(e) = engine
+            .snapshot_debug_events()
+            .events
+            .into_iter()
+            .find(|e| lost(e))
+        {
+            break e.details.unwrap_or_default();
+        }
+        assert!(Instant::now() < deadline, "hung device never reaped");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    eprintln!("hot_unplugged details: {details}");
+    assert!(
+        details.contains("cause=REST status poll failed") && details.contains("no WebSocket data"),
+        "{details}"
+    );
+}

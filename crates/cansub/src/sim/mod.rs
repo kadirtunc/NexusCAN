@@ -58,6 +58,11 @@ pub struct SimChaos {
     /// confirm immediately). A `DELETE /api/can/{ch}/ws` arriving during the delay aborts the session
     /// (logged as [`SimCloseKind::Delete`]); exercises the §2.7 "no confirmation in 500 ms" path.
     pub close_ack_delay: Option<std::time::Duration>,
+    /// Delay every `GET /api/can/{ch}` (channel status) response by this much (default `None` =
+    /// answer immediately) while the channel WebSockets keep streaming. Models an embedded device
+    /// whose HTTP/TLS server slows down under bus load; a value above the client timeout makes
+    /// every status poll time out.
+    pub rest_delay: Option<std::time::Duration>,
 }
 
 /// Emulator configuration.
@@ -170,6 +175,8 @@ impl Default for Phy {
 pub(crate) struct ChannelState {
     pub(crate) ws_active: AtomicBool,
     pub(crate) abort: AtomicBool,
+    /// Test hook ([`SimHandle::set_ws_stalled`]): the open WebSocket stays up but sends nothing.
+    pub(crate) ws_stalled: AtomicBool,
     pub(crate) listen_only: AtomicBool,
     pub(crate) tx_ack_frames: AtomicBool,
     pub(crate) error_frames: AtomicBool,
@@ -190,6 +197,7 @@ impl ChannelState {
         Self {
             ws_active: AtomicBool::new(false),
             abort: AtomicBool::new(false),
+            ws_stalled: AtomicBool::new(false),
             listen_only: AtomicBool::new(phy.listen_only),
             tx_ack_frames: AtomicBool::new(phy.tx_ack_frames),
             error_frames: AtomicBool::new(phy.error_frames),
@@ -390,6 +398,15 @@ impl SimHandle {
             if c.ws_active.load(Ordering::Acquire) {
                 lock(&c.inject).extend(frames.iter().copied());
             }
+        }
+    }
+
+    /// Freezes (`true`) or resumes (`false`) device → client traffic on channel `ch` (1-based): the
+    /// WebSocket stays connected and client frames are still read, but nothing (RX, TX acks,
+    /// error frames) is sent while stalled. Models a hung device / network black hole.
+    pub fn set_ws_stalled(&self, ch: u8, stalled: bool) {
+        if let Some(c) = self.shared.channel(ch) {
+            c.ws_stalled.store(stalled, Ordering::Release);
         }
     }
 

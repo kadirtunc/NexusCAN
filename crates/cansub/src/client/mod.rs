@@ -14,6 +14,7 @@
 mod channel;
 mod device;
 mod rest;
+mod sockwait;
 mod tls;
 mod ws;
 

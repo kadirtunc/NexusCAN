@@ -13,6 +13,11 @@
 //!   at open (no loss). `send_frame` builds the SDK frame on the stack.
 //! - **Non-blocking health:** a per-channel thread polls `GET /api/can/{ch}` at 1 Hz into
 //!   atomics; [`CanChannel::health`] only loads them.
+//! - **WebSocket is the liveness authority:** an embedded device's HTTP/TLS server can answer
+//!   slowly under bus load while the WebSocket keeps streaming. Failed status polls alone never
+//!   disconnect: that needs `HEALTH_FAILS_DISCONNECT` failed polls in a row **and** no WebSocket
+//!   event for `WS_SILENCE_DISCONNECT`. Every disconnect path records a cause
+//!   ([`CanChannel::disconnect_reason`]).
 //! - **Panic Stop:** [`CanChannel::abort_pending_tx`] discards the device TX queue
 //!   (`DELETE /ws`), deletes device-resident transmit jobs and re-applies the full PHY config
 //!   with `listen_only = true`. RX resumes on a fresh WebSocket (lazily, from `recv_batch`).
@@ -35,9 +40,9 @@ use nexus_core::{
     BusId, RawCanFrame, EXT_CAN_ID_MASK, FLAG_BRS, FLAG_ERROR, FLAG_ESI, FLAG_EXTENDED, FLAG_FD,
     FLAG_HW_TIMESTAMP, FLAG_RTR, FLAG_TX, STD_CAN_ID_MASK,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex as PlMutex, RwLock};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -51,8 +56,13 @@ const MDNS_TIMEOUT: Duration = Duration::from_millis(1500);
 const MDNS_STALE_AFTER: Duration = Duration::from_secs(5);
 /// Health poll period (contract §3.4: 1 Hz).
 const HEALTH_PERIOD: Duration = Duration::from_secs(1);
-/// Consecutive failed health polls before the channel reports `Disconnected`.
+/// Consecutive failed health polls needed (together with [`WS_SILENCE_DISCONNECT`]) before the
+/// channel reports `Disconnected`.
 const HEALTH_FAILS_DISCONNECT: u32 = 2;
+/// WebSocket silence (no RX frame, error frame or TX ack) needed (together with
+/// [`HEALTH_FAILS_DISCONNECT`] failed status polls) before the channel reports `Disconnected`.
+/// While events flow, failed status polls only keep the last known bus state.
+const WS_SILENCE_DISCONNECT: Duration = Duration::from_secs(3);
 /// RX overflow ring capacity (allocated once per open channel, never grows). When full, the
 /// newest frame is dropped and counted in [`CanChannel::driver_dropped_frames`].
 pub const RX_RING_CAPACITY: usize = 4096;
@@ -614,7 +624,19 @@ struct HealthAtomics {
     state: AtomicU8,
     tec: AtomicU32,
     rec: AtomicU32,
+    /// Sticky. Only set through [`HealthAtomics::declare_disconnected`].
     disconnected: AtomicBool,
+    /// Time base of `last_ws_ms` (channel open).
+    epoch: Instant,
+    /// ms since `epoch` of the last `recv_batch` call that received ≥ 1 WebSocket event
+    /// (one store per such batch, never per frame).
+    last_ws_ms: AtomicU64,
+    /// Consecutive failed status polls (0 after any success).
+    rest_fails: AtomicU32,
+    /// Last status poll error (health thread, written on failure only: ≤ 1 Hz cold path).
+    rest_err: PlMutex<String>,
+    /// Cause of the disconnect; written once, before `disconnected` is set (cold path).
+    reason: PlMutex<Option<String>>,
 }
 
 impl HealthAtomics {
@@ -624,7 +646,56 @@ impl HealthAtomics {
             tec: AtomicU32::new(0),
             rec: AtomicU32::new(0),
             disconnected: AtomicBool::new(false),
+            epoch: Instant::now(),
+            last_ws_ms: AtomicU64::new(0),
+            rest_fails: AtomicU32::new(0),
+            rest_err: PlMutex::new(String::new()),
+            reason: PlMutex::new(None),
         }
+    }
+
+    /// Hot path (once per batch with ≥ 1 event): one clock read + one relaxed store.
+    #[inline]
+    fn note_ws_activity(&self) {
+        let ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ws_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn ws_silence(&self) -> Duration {
+        let last = Duration::from_millis(self.last_ws_ms.load(Ordering::Relaxed));
+        self.epoch.elapsed().saturating_sub(last)
+    }
+
+    /// Sets the sticky flag; the first caller's cause wins. The reason is stored before the flag
+    /// (under the same lock), so whoever sees `disconnected` also finds the reason.
+    fn declare_disconnected(&self, reason: impl FnOnce() -> String) {
+        let mut slot = self.reason.lock();
+        if self.disconnected.load(Ordering::Acquire) {
+            return;
+        }
+        *slot = Some(reason());
+        self.disconnected.store(true, Ordering::Release);
+    }
+
+    /// Status-poll verdict: disconnect only when REST failed [`HEALTH_FAILS_DISCONNECT`]× in a row
+    /// AND the WebSocket has been silent for [`WS_SILENCE_DISCONNECT`]. Cheap enough for
+    /// [`CanChannel::health`] (one relaxed load in the common case).
+    fn evaluate_rest_liveness(&self) {
+        let fails = self.rest_fails.load(Ordering::Relaxed);
+        if fails < HEALTH_FAILS_DISCONNECT || self.disconnected.load(Ordering::Relaxed) {
+            return;
+        }
+        let silence = self.ws_silence();
+        if silence < WS_SILENCE_DISCONNECT {
+            return;
+        }
+        self.declare_disconnected(|| {
+            format!(
+                "REST status poll failed {fails}x: {}; no WebSocket data for {:.1} s",
+                self.rest_err.lock(),
+                silence.as_secs_f64()
+            )
+        });
     }
 }
 
@@ -639,6 +710,7 @@ fn spawn_health_thread(dev: Arc<Device>, ch: u8, h: Arc<HealthAtomics>) -> mpsc:
                 match dev.channel_status(ch) {
                     Ok(st) => {
                         fails = 0;
+                        h.rest_fails.store(0, Ordering::Relaxed);
                         let state = match st.state {
                             CanState::ErrorActive => Some(BusState::Active),
                             CanState::ErrorWarning => Some(BusState::Warning),
@@ -653,12 +725,17 @@ fn spawn_health_thread(dev: Arc<Device>, ch: u8, h: Arc<HealthAtomics>) -> mpsc:
                         h.tec.store(st.tx_error_count, Ordering::Relaxed);
                         h.rec.store(st.rx_error_count, Ordering::Relaxed);
                     }
-                    Err(_) => {
-                        fails += 1;
-                        if fails >= HEALTH_FAILS_DISCONNECT {
-                            h.disconnected.store(true, Ordering::Release);
-                        }
+                    Err(e) => {
+                        // A slow/failed status poll is NOT proof of a dead device: the WebSocket
+                        // decides (see `evaluate_rest_liveness`); the last bus state stays.
+                        fails = fails.saturating_add(1);
+                        *h.rest_err.lock() = e.to_string();
+                        h.rest_fails.store(fails, Ordering::Relaxed);
                     }
+                }
+                h.evaluate_rest_liveness();
+                if h.disconnected.load(Ordering::Acquire) {
+                    break;
                 }
                 match stop_rx.recv_timeout(HEALTH_PERIOD) {
                     Err(RecvTimeoutError::Timeout) => {}
@@ -818,8 +895,8 @@ fn raw_to_sdk(frame: &RawCanFrame) -> Result<CanFrame, AdapterError> {
 }
 
 impl CansubChannel {
-    fn mark_disconnected(&mut self) {
-        self.health.disconnected.store(true, Ordering::Release);
+    fn mark_disconnected(&mut self, reason: impl FnOnce() -> String) {
+        self.health.declare_disconnected(reason);
     }
 
     /// Lazily re-opens the WebSocket after a Panic Stop abort (listen-only RX keeps flowing).
@@ -838,7 +915,9 @@ impl CansubChannel {
                 }
                 Err(e) => {
                     self.reopen_at = None;
-                    self.mark_disconnected();
+                    self.mark_disconnected(|| {
+                        format!("WebSocket re-open after Panic Stop failed: {e}")
+                    });
                     Err(map_sdk(e, "re-open channel after Panic Stop"))
                 }
             },
@@ -919,7 +998,9 @@ impl CanChannel for CansubChannel {
         let Some(chan) = self.chan.as_mut() else {
             return Ok(n);
         };
+        let mut got_event = false;
         let res = chan.poll(wait, &mut |ev| {
+            got_event = true;
             let f = event_to_raw(ev, bus_id);
             if n < out_batch.len() {
                 out_batch[n] = f;
@@ -928,12 +1009,16 @@ impl CanChannel for CansubChannel {
                 push_overflow(ring, rx_dropped, f);
             }
         });
+        if got_event {
+            // Liveness for the health thread (RX, error frames and TX acks all count).
+            self.health.note_ws_activity();
+        }
         match res {
             Ok(_) => Ok(n),
-            Err(_) => {
+            Err(e) => {
                 // Session ended without our Panic Stop (device gone, cable, DELETE by another tool).
                 self.chan = None;
-                self.mark_disconnected();
+                self.mark_disconnected(|| format!("WebSocket ended: {e}"));
                 if n > 0 {
                     Ok(n)
                 } else {
@@ -972,6 +1057,9 @@ impl CanChannel for CansubChannel {
     }
 
     fn health(&self) -> BusHealthSnapshot {
+        // Re-checked here (not only every ≥ 1 s in the health thread) so a hung device is reported
+        // ~`WS_SILENCE_DISCONNECT` after its last WebSocket event once REST is already failing.
+        self.health.evaluate_rest_liveness();
         if self.health.disconnected.load(Ordering::Acquire) {
             return BusHealthSnapshot {
                 state: BusState::Disconnected,
@@ -996,6 +1084,10 @@ impl CanChannel for CansubChannel {
 
     fn bit_timing_note(&self) -> Option<String> {
         Some(self.timing_note.clone())
+    }
+
+    fn disconnect_reason(&self) -> Option<String> {
+        self.health.reason.lock().clone()
     }
 
     /// `DELETE /ws` (discard device TX queue) → delete transmit jobs → full PHY with

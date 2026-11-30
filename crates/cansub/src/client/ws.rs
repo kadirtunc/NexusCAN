@@ -31,11 +31,12 @@ pub(crate) fn config() -> WebSocketConfig {
         .max_write_buffer_size(WRITE_BUFFER + MAX_WS_MESSAGE)
 }
 
-/// `true` for read / write timeouts (`SO_RCVTIMEO` → `WouldBlock` on Unix, `TimedOut` on Windows).
+/// `true` for `WouldBlock` (non-blocking socket: no data / no buffer space) and `TimedOut`.
 pub(crate) fn is_timeout(e: &tungstenite::Error) -> bool {
     matches!(e, tungstenite::Error::Io(io) if is_timeout_io(io))
 }
 
+/// `WouldBlock` / `TimedOut`. Deliberately not os error 997: that race is prevented, not hidden.
 pub(crate) fn is_timeout_io(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -76,7 +77,13 @@ pub(crate) fn open(target: &TlsTarget, ch: u8) -> Result<Ws, Error> {
     let mut attempt = tungstenite::client::client_with_config(request, stream, Some(config()));
     loop {
         match attempt {
-            Ok((ws, _response)) => return Ok(ws),
+            Ok((ws, _response)) => {
+                // Streaming uses a non-blocking socket + `sockwait` (poll / WSAPoll), never
+                // `SO_RCVTIMEO`: on Windows (overlapped sockets) a recv timeout racing with
+                // arriving data fails with os error 997 and may lose data.
+                ws.get_ref().sock.set_nonblocking(true)?;
+                return Ok(ws);
+            }
             Err(HandshakeError::Interrupted(mid)) => {
                 if Instant::now() >= deadline {
                     return Err(Error::Io(std::io::Error::new(

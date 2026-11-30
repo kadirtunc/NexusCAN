@@ -129,12 +129,36 @@ pub(crate) fn serve_connection(shared: &Arc<Shared>, tcp: TcpStream) {
         if head.path != "/sim/log" {
             log_request(shared, &head.method, &head.path, &body);
         }
+        if let Some(delay) = shared.chaos.rest_delay.filter(|_| is_status_get(&head)) {
+            stall(shared, delay);
+        }
         let reply = route(shared, &head.method, &head.path, &body);
         if write_response(&mut tls, &reply, head.close).is_err() || head.close {
             tls.conn.send_close_notify();
             let _ = tls.flush();
             return;
         }
+    }
+}
+
+/// `GET /api/can/{ch}` (channel status poll), the target of [`super::SimChaos::rest_delay`].
+fn is_status_get(head: &Head) -> bool {
+    head.method == "GET"
+        && head
+            .path
+            .strip_prefix("/api/can/")
+            .is_some_and(|ch| !ch.is_empty() && ch.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Sleeps `delay` in short slices (emulator shutdown cuts it short).
+fn stall(shared: &Shared, delay: Duration) {
+    let deadline = Instant::now() + delay;
+    while !shared.stopping() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(HTTP_POLL));
     }
 }
 

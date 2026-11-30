@@ -126,6 +126,10 @@ pub(crate) struct ConnectedBusHandle {
     /// Write barrier: non-zero while this bus's io thread is between "enter gate" and
     /// "`send_frame` returned" (see [`TxInFlightGuard`] and [`wait_tx_quiesced`]).
     tx_in_flight: Arc<AtomicU32>,
+    /// Why the io thread ended the bus on its own (driver [`CanChannel::disconnect_reason`] or a
+    /// generic fallback). Written once by the io thread before it exits (cold path), read by the
+    /// reaper after `shutdown()` joined that thread, for the `bus.hot_unplugged` details.
+    disconnect_reason: Arc<Mutex<Option<String>>>,
 }
 
 /// What [`PipelineEngine::quiesce_bus_after_disarm`] waits on (cloned under the buses lock).
@@ -675,6 +679,8 @@ impl PipelineEngine {
         let tx_in_flight = Arc::new(AtomicU32::new(0));
         let io_in_flight = Arc::clone(&tx_in_flight);
         let io_debug = Arc::clone(&self.debug_hub);
+        let disconnect_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let io_reason = Arc::clone(&disconnect_reason);
 
         let io_join = thread::Builder::new()
             .name(format!("nexus-bus-io-{bus_id}"))
@@ -697,6 +703,7 @@ impl PipelineEngine {
                     io_rx_err,
                     diag_ctl_rx,
                     io_debug,
+                    io_reason,
                 );
             })
             .map_err(|e| HalError::Adapter(AdapterError::Io(e)))?;
@@ -717,6 +724,7 @@ impl PipelineEngine {
             listen_only_enforcement,
             tx_epoch: Arc::clone(&self.tx_epoch),
             tx_in_flight,
+            disconnect_reason,
         })
     }
 
@@ -3379,6 +3387,7 @@ fn run_bus_io_loop(
     rx_errors: Arc<AtomicU32>,
     diag_ctl_rx: Receiver<TapCtl>,
     debug_hub: Arc<DebugEventHub>,
+    disconnect_reason: Arc<Mutex<Option<String>>>,
 ) {
     #[cfg(any(test, feature = "test-hooks"))]
     {
@@ -3412,6 +3421,9 @@ fn run_bus_io_loop(
     let mut reported_driver_dropped = driver_dropped_seen;
     let mut reported_echo_evicted = 0u64;
     let mut last_report = Instant::now();
+    // Set when the loop ends because the channel died (not on a requested stop): fallback cause
+    // when the driver has no `disconnect_reason`.
+    let mut lost: Option<&'static str> = None;
 
     while !bus_stop.load(Ordering::Acquire) && !engine_stop.load(Ordering::Acquire) {
         // 0. Cold path: diag tap add/remove.
@@ -3532,6 +3544,7 @@ fn run_bus_io_loop(
             }
             Err(AdapterError::ChannelClosed) => {
                 tx_armed.store(false, Ordering::SeqCst);
+                lost = Some("driver reported the channel closed");
                 break;
             }
             Err(_) => {
@@ -3568,11 +3581,18 @@ fn run_bus_io_loop(
             }
             if h.state == BusState::Disconnected {
                 tx_armed.store(false, Ordering::SeqCst);
+                lost = Some("driver reported bus state Disconnected");
                 break;
             }
         }
     }
 
+    if let Some(fallback) = lost {
+        let reason = channel
+            .disconnect_reason()
+            .unwrap_or_else(|| fallback.to_string());
+        *disconnect_reason.lock() = Some(reason);
+    }
     tx_armed.store(false, Ordering::SeqCst);
     // Close all diag taps and reject their queued sends with `Closed` before the channel goes.
     taps.shutdown(&tx_rx, &diag_ctl_rx);
@@ -3942,6 +3962,12 @@ fn reap_dead_bus_handles(
         let dev_id = handle.descriptor.device_id.clone();
         let chan_name = handle.descriptor.channel_name.clone();
         handle.shutdown();
+        // `shutdown()` joined the io thread, so its reason (if any) is final here.
+        let cause = handle
+            .disconnect_reason
+            .lock()
+            .take()
+            .unwrap_or_else(|| "unknown (no driver reason)".to_string());
         debug_hub.record(
             "warn",
             "CONN",
@@ -3953,7 +3979,7 @@ fn reap_dead_bus_handles(
                 u16::from(bus_id) + 1
             ),
             Some(format!(
-                "channel={chan_name}, periodicJobsStopped=true, txArmed=false"
+                "channel={chan_name}, cause={cause}, periodicJobsStopped=true, txArmed=false"
             )),
         );
     }
@@ -5393,6 +5419,7 @@ mod echo_suppress_pipeline_tests {
                     Arc::new(AtomicU32::new(0)),
                     diag_ctl_rx,
                     Arc::new(DebugEventHub::new_in_memory()),
+                    Arc::new(Mutex::new(None)),
                 );
             });
             Self {

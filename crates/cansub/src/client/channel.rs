@@ -1,5 +1,6 @@
 //! [`Channel`]: streaming RX / TX over one channel WebSocket.
 
+use std::io;
 use std::net::Shutdown;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,16 +9,13 @@ use bytes::BytesMut;
 use tungstenite::Message;
 
 use super::device::DeviceInner;
+use super::sockwait::{self, Interest};
 use super::ws::{is_timeout, map_error, Ws};
 use super::{Device, Error};
 use crate::proto::{encode_hdlc, CanFrame, Decoder, DecoderStats, EncodeError, Event};
 
 /// Close-confirmation wait per §2.7 step (WS close, then `DELETE /ws`).
 const CLOSE_ACK_WAIT: Duration = Duration::from_millis(500);
-/// Smallest socket read timeout used by [`Channel::poll`] (a zero timeout is not allowed).
-const MIN_WAIT: Duration = Duration::from_millis(1);
-/// Re-arm the socket read timeout only when the remaining time shrank by more than this.
-const REARM_SLACK: Duration = Duration::from_millis(1);
 /// TX staging buffer; [`encode_hdlc`] caps each HDLC frame at [`crate::proto::MAX_WIRE_HDLC`].
 const TX_BUF: usize = 1500;
 /// Capacity of the reused TX message buffer (≥ one HDLC frame).
@@ -40,8 +38,6 @@ pub struct Channel {
     /// Reused message buffer: each message is `split().freeze()`d off it; tungstenite copies the
     /// payload into its write buffer and drops it, so `reserve` reclaims the same allocation.
     tx_msg: BytesMut,
-    /// Read timeout currently set on the socket.
-    armed: Option<Duration>,
     /// Set once the connection ended (peer close / error); later calls fail with this reason.
     ended: Option<String>,
     /// Close sequence already ran.
@@ -68,7 +64,6 @@ impl Channel {
             decoder: Decoder::new(),
             tx_buf: [0; TX_BUF],
             tx_msg: BytesMut::with_capacity(TX_MSG_CAP),
-            armed: None,
             ended: None,
             done: false,
             text_messages: 0,
@@ -88,18 +83,34 @@ impl Channel {
         }
     }
 
-    /// Sets the socket read timeout to `d` unless the armed value is already within slack.
-    fn arm(&mut self, d: Duration) -> Result<(), Error> {
-        let d = d.max(MIN_WAIT);
-        let keep = matches!(self.armed, Some(cur) if cur >= d && cur <= d + REARM_SLACK);
-        if !keep {
-            self.ws.get_ref().sock.set_read_timeout(Some(d))?;
-            self.armed = Some(d);
-        }
-        Ok(())
+    /// Waits (no allocation) until the non-blocking socket is ready for `interest` or `d` elapsed.
+    fn wait_io(&self, interest: Interest, d: Duration) -> io::Result<()> {
+        sockwait::wait(&self.ws.get_ref().sock, interest, d)
     }
 
-    /// Delivers received events to `sink`, waiting at most about `timeout` (+≤ 1 ms) in total.
+    /// Flushes queued WebSocket / TLS output on the non-blocking socket, waiting for writability
+    /// on `WouldBlock`, bounded by the connection I/O timeout. A stall past it is reported as
+    /// `TimedOut` (not a connection loss); queued data stays buffered for the next flush.
+    fn flush_bounded(&mut self) -> Result<(), tungstenite::Error> {
+        let deadline = Instant::now() + self.dev.target.timeout;
+        loop {
+            match self.ws.flush() {
+                Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(tungstenite::Error::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "WebSocket write stalled",
+                        )));
+                    }
+                    self.wait_io(Interest::Write, remaining)?;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Delivers received events to `sink`, waiting at most about `timeout` in total.
     /// Returns the number of events delivered (`0` on timeout). After the device ended the
     /// session (close, `DELETE /ws`, connection loss) it returns an error.
     pub fn poll(
@@ -112,12 +123,13 @@ impl Channel {
         let mut n = 0usize;
         let mut first = true;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if !first && remaining.is_zero() {
+            // A continuous stream never hits `WouldBlock`: bound the call by the deadline too.
+            if !first && Instant::now() >= deadline {
                 return Ok(n);
             }
             first = false;
-            self.arm(remaining)?;
+            // Non-blocking read: drains what rustls / tungstenite already buffered, then
+            // `WouldBlock` (partial TLS records / WS frames stay buffered).
             match self.ws.read() {
                 Ok(Message::Binary(b)) => {
                     self.decoder.push(&b, &mut |e| {
@@ -128,7 +140,7 @@ impl Channel {
                 Ok(Message::Text(_)) => self.text_messages += 1,
                 Ok(Message::Close(_)) => {
                     // tungstenite queued the confirmation; push it out.
-                    let _ = self.ws.flush();
+                    let _ = self.flush_bounded();
                     self.ended = Some("WebSocket closed by the device".into());
                     return if n > 0 {
                         Ok(n)
@@ -137,13 +149,27 @@ impl Channel {
                     };
                 }
                 Ok(_) => {} // ping / pong / raw frame: tungstenite answers pings itself
-                Err(e) if is_timeout(&e) => return Ok(n),
-                Err(e) => {
-                    let e = map_error(e);
-                    self.ended = Some(format!("connection lost: {e}"));
-                    return if n > 0 { Ok(n) } else { Err(e) };
+                Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(n);
+                    }
+                    // Spurious wake / readable-then-WouldBlock just loops until the deadline.
+                    if let Err(e) = self.wait_io(Interest::Read, remaining) {
+                        return self.lost(Error::Io(e), n);
+                    }
                 }
+                Err(e) => return self.lost(map_error(e), n),
             }
+        }
+    }
+
+    fn lost(&mut self, e: Error, n: usize) -> Result<usize, Error> {
+        self.ended = Some(format!("connection lost: {e}"));
+        if n > 0 {
+            Ok(n)
+        } else {
+            Err(e)
         }
     }
 
@@ -168,12 +194,19 @@ impl Channel {
             self.tx_msg.reserve(TX_MSG_CAP);
             self.tx_msg.extend_from_slice(&self.tx_buf[..len]);
             let msg = Message::Binary(self.tx_msg.split().freeze());
-            if let Err(e) = self.ws.write(msg) {
-                return Err(self.fail(e));
+            match self.ws.write(msg) {
+                Ok(()) => {}
+                // Message is queued; the socket buffer is full: drain it (bounded) before the next.
+                Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if let Err(e) = self.flush_bounded() {
+                        return Err(self.fail(e));
+                    }
+                }
+                Err(e) => return Err(self.fail(e)),
             }
             i += used;
         }
-        if let Err(e) = self.ws.flush() {
+        if let Err(e) = self.flush_bounded() {
             return Err(self.fail(e));
         }
         Ok(())
@@ -231,20 +264,34 @@ impl Channel {
     }
 
     /// Reads (discarding data) until the close confirmation or end of connection; `false` on timeout.
+    /// Also pushes out our queued close frame (tungstenite only retries queued pongs from `read`).
     fn wait_close(&mut self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || self.arm(remaining).is_err() {
+            if remaining.is_zero() {
                 return false;
             }
+            let write_blocked = matches!(
+                self.ws.flush(),
+                Err(tungstenite::Error::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock
+            );
             match self.ws.read() {
                 Ok(Message::Close(_)) => {
                     let _ = self.ws.flush();
                     return true;
                 }
                 Ok(_) => {}
-                Err(e) if is_timeout(&e) => {}
+                Err(e) if is_timeout(&e) => {
+                    let interest = if write_blocked {
+                        Interest::Write
+                    } else {
+                        Interest::Read
+                    };
+                    if self.wait_io(interest, remaining).is_err() {
+                        return false;
+                    }
+                }
                 Err(_) => return true, // ConnectionClosed / EOF: the session is over
             }
         }

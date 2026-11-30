@@ -185,6 +185,9 @@ impl<'a> Session<'a> {
             }
 
             // ---- device → client ----
+            if self.st.ws_stalled.load(Ordering::Acquire) {
+                continue; // hung device: connection open, nothing sent (read timeout paces the loop)
+            }
             let now = Instant::now();
             let clock = *lock(&self.shared.clock);
             match &self.shared.source {

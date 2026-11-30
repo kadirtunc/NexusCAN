@@ -4,7 +4,7 @@
 //! cansub-sim --channels 2|4 --device-id <8 hex> --bind 127.0.0.1:8443
 //!            --source mock|silent|replay:<candump.log> --fps N
 //!            [--split-ws] [--corrupt-crc P] [--garbage P] [--inject-errors] [--seed N]
-//!            [--ca-out <root-ca.pem>] [--duration <seconds>]
+//!            [--rest-delay <ms>] [--ca-out <root-ca.pem>] [--duration <seconds>]
 //! ```
 
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ use cansub::sim::{SimConfig, SimHandle, SimSource};
 
 const USAGE: &str = "usage: cansub-sim --channels 2|4 --device-id <8 hex> --bind <addr:port> \
 --source mock|silent|replay:<file> --fps N [--split-ws] [--corrupt-crc P] [--garbage P] \
-[--inject-errors] [--seed N] [--ca-out <path>] [--duration <s>]";
+[--inject-errors] [--seed N] [--rest-delay <ms>] [--ca-out <path>] [--duration <s>]";
 
 struct Args {
     cfg: SimConfig,
@@ -51,6 +51,11 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--garbage" => cfg.chaos.garbage = num(value(&mut it, flag)?, flag)?,
             "--inject-errors" => cfg.chaos.inject_errors = true,
             "--seed" => cfg.chaos.seed = num(value(&mut it, flag)?, flag)?,
+            // Delays every `GET /api/can/{ch}` status response (slow embedded REST under load).
+            "--rest-delay" => {
+                cfg.chaos.rest_delay =
+                    Some(Duration::from_millis(num(value(&mut it, flag)?, flag)?))
+            }
             "--ca-out" => ca_out = Some(PathBuf::from(value(&mut it, flag)?)),
             "--duration" => {
                 duration = Some(Duration::from_secs_f64(num(value(&mut it, flag)?, flag)?))

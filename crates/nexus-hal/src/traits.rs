@@ -204,4 +204,11 @@ pub trait CanChannel: Send {
     fn bit_timing_note(&self) -> Option<String> {
         None
     }
+
+    /// Why the channel reported [`BusState::Disconnected`] / `ChannelClosed` on its own (e.g.
+    /// "WebSocket ended: …"), for the `bus.hot_unplugged` log. Read once by the bus-io thread when
+    /// it gives the channel up (cold path). Default: the driver does not track a cause.
+    fn disconnect_reason(&self) -> Option<String> {
+        None
+    }
 }
