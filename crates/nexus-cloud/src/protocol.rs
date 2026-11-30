@@ -177,6 +177,10 @@ pub struct RateControlFrame {
     pub target_hz: BridgeTargetHz,
     #[serde(default)]
     pub reason: Option<String>,
+    /// Live test pipeline active in the room (docs/specs/test-pipelines.md §6.2): the bridge
+    /// must forward every chronological frame between snapshots. Absent on older clouds = false.
+    #[serde(default)]
+    pub complete_chrono: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,7 +342,13 @@ pub struct ChronologicalFrameWireDto {
     pub arb_id: u32,
     pub is_extended: bool,
     pub is_fd: bool,
+    /// CAN-FD bit-rate switch (`isBrs`). Defaults to `false` for older peers.
+    #[serde(default)]
+    pub is_brs: bool,
     pub is_tx: bool,
+    /// Error frame (`isError`); `arb_id` then carries the error-class mask. Defaults to `false`.
+    #[serde(default)]
+    pub is_error: bool,
     pub dlc: u8,
     pub raw_bytes: Vec<u8>,
 }
@@ -361,6 +371,13 @@ pub struct BridgeTelemetryFrame {
     pub buses: Vec<BusHealthWireDto>,
     pub frames: Vec<FrameTelemetryWireDto>,
     pub recent_chronological: Vec<ChronologicalFrameWireDto>,
+    /// Stream-wide index of `recent_chronological[0]` (frames ingested by the local pipeline
+    /// since start). Gaps between snapshots reveal lost frames. `None` = continuity unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrono_seq_start: Option<u64>,
+    /// Frames were omitted since the previous snapshot (accumulator cap, lag, ring wrap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrono_truncated: Option<bool>,
 }
 
 impl BridgeTelemetryFrame {
@@ -380,6 +397,48 @@ impl BridgeTelemetryFrame {
             buses: Vec::new(),
             frames: Vec::new(),
             recent_chronological: Vec::new(),
+            chrono_seq_start: None,
+            chrono_truncated: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod chronological_wire_tests {
+    use super::ChronologicalFrameWireDto;
+
+    #[test]
+    fn old_json_without_brs_and_error_still_deserializes() {
+        let old = r#"{"timestampUs":1000,"busId":1,"messageKey":"STD:0x101","arbId":257,
+            "isExtended":false,"isFd":true,"isTx":true,"dlc":2,"rawBytes":[170,187]}"#;
+        let f: ChronologicalFrameWireDto = serde_json::from_str(old).expect("old wire frame");
+        assert!(!f.is_brs);
+        assert!(!f.is_error);
+        assert!(f.is_fd);
+        assert!(f.is_tx);
+        assert_eq!(f.raw_bytes, vec![0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn new_json_carries_camel_case_is_brs_and_is_error() {
+        let frame = ChronologicalFrameWireDto {
+            timestamp_us: 2_000,
+            bus_id: 0,
+            message_key: "ERR:0x00000080".to_string(),
+            arb_id: 0x80,
+            is_extended: false,
+            is_fd: true,
+            is_brs: true,
+            is_tx: false,
+            is_error: true,
+            dlc: 0,
+            raw_bytes: Vec::new(),
+        };
+        let json = serde_json::to_value(&frame).expect("serialize");
+        assert_eq!(json["isBrs"], serde_json::Value::Bool(true));
+        assert_eq!(json["isError"], serde_json::Value::Bool(true));
+        assert!(json.get("is_brs").is_none() && json.get("is_error").is_none());
+        let back: ChronologicalFrameWireDto = serde_json::from_value(json).expect("roundtrip");
+        assert_eq!(back, frame);
     }
 }

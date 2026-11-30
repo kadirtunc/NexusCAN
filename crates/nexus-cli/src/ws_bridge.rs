@@ -14,7 +14,7 @@ use nexus_cloud::{
     ChronologicalFrameWireDto, CloudProtocolError, CycleHealthKind, ExponentialBackoff,
     FrameTelemetryWireDto, InboundCloudMessage, LiveSignalWireDto, SchemaAckStatus,
 };
-use nexus_hal::{BusHealthDto, ChronologicalFrameDto, FrameTelemetryDto, TelemetrySnapshotDto};
+use nexus_hal::{BusHealthDto, FrameTelemetryDto, TelemetrySnapshotDto};
 use nexus_netdb::DatabaseSchemaDto;
 use serde::Serialize;
 use thiserror::Error;
@@ -28,6 +28,8 @@ use crate::config::{detect_host_os_label, EffectiveAgentConfig};
 use crate::web_status::SharedAgentState;
 
 pub const MAX_CHRONOLOGICAL_ACCUM: usize = 320;
+/// Per-emission cap while the cloud requests a complete chronological stream (live test run).
+pub const MAX_CHRONOLOGICAL_ACCUM_COMPLETE: usize = 16_384;
 pub const DEFAULT_BACKOFF_BASE_MS: u64 = 1_000;
 pub const DEFAULT_BACKOFF_MAX_MS: u64 = 15_000;
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -591,6 +593,8 @@ pub fn coalesce_and_convert_snapshot(
         buses,
         frames: coalesced_frames,
         recent_chronological: chronological_frames,
+        chrono_seq_start: None,
+        chrono_truncated: None,
     }
 }
 
@@ -656,25 +660,93 @@ fn convert_single_frame_telemetry(f: &FrameTelemetryDto) -> FrameTelemetryWireDt
     }
 }
 
-fn push_chronological_capped(
-    ring: &mut VecDeque<ChronologicalFrameWireDto>,
-    incoming: &[ChronologicalFrameDto],
-) {
-    for c in incoming {
-        if ring.len() >= MAX_CHRONOLOGICAL_ACCUM {
-            ring.pop_front();
+/// Chronological frame accumulator between emitted bridge snapshots with stream-wide indexing
+/// (docs/specs/test-pipelines.md §6.2). Index = frames ingested by the local pipeline
+/// (`total_frames_rx + total_frames_tx + total_frames_err`), so lost frames (accumulator cap,
+/// `RecvError::Lagged`, local ring wrap) show as `chrono_truncated` and an index gap.
+pub struct ChronoAccumulator {
+    ring: VecDeque<ChronologicalFrameWireDto>,
+    complete: bool,
+    end_index: u64,
+    last_total: Option<u64>,
+    truncated: bool,
+}
+
+impl ChronoAccumulator {
+    pub fn new() -> Self {
+        Self {
+            ring: VecDeque::with_capacity(MAX_CHRONOLOGICAL_ACCUM),
+            complete: false,
+            end_index: 0,
+            last_total: None,
+            truncated: false,
         }
-        ring.push_back(ChronologicalFrameWireDto {
-            timestamp_us: c.timestamp_us,
-            bus_id: c.bus_id,
-            message_key: c.message_key.clone(),
-            arb_id: c.arb_id,
-            is_extended: c.is_extended,
-            is_fd: c.is_fd,
-            is_tx: false,
-            dlc: c.dlc.min(64),
-            raw_bytes: c.raw_bytes.clone(),
-        });
+    }
+
+    pub fn set_complete(&mut self, complete: bool) {
+        self.complete = complete;
+    }
+
+    fn cap(&self) -> usize {
+        if self.complete {
+            MAX_CHRONOLOGICAL_ACCUM_COMPLETE
+        } else {
+            MAX_CHRONOLOGICAL_ACCUM
+        }
+    }
+
+    pub fn push(&mut self, snap: &TelemetrySnapshotDto) {
+        let total = snap
+            .total_frames_rx
+            .saturating_add(snap.total_frames_tx)
+            .saturating_add(snap.total_frames_err);
+        let incoming_start = total.saturating_sub(snap.recent_chronological.len() as u64);
+        match self.last_total {
+            // Local pipeline reset: indexes restart, continuity is broken.
+            Some(prev) if total < prev => self.truncated = true,
+            // Frames between the previous snapshot and this one never reached us.
+            Some(prev) if incoming_start > prev => self.truncated = true,
+            _ => {}
+        }
+        self.last_total = Some(total);
+        self.end_index = total;
+        let cap = self.cap();
+        for c in &snap.recent_chronological {
+            if self.ring.len() >= cap {
+                self.ring.pop_front();
+                self.truncated = true;
+            }
+            self.ring.push_back(ChronologicalFrameWireDto {
+                timestamp_us: c.timestamp_us,
+                bus_id: c.bus_id,
+                message_key: c.message_key.clone(),
+                arb_id: c.arb_id,
+                is_extended: c.is_extended,
+                is_fd: c.is_fd,
+                is_brs: c.is_brs,
+                is_tx: c.is_tx,
+                is_error: c.is_error,
+                dlc: c.dlc.min(64),
+                raw_bytes: c.raw_bytes.clone(),
+            });
+        }
+        while self.ring.len() > cap {
+            self.ring.pop_front();
+            self.truncated = true;
+        }
+    }
+
+    /// Frames since the previous emission + index of the first one + truncation flag.
+    pub fn drain(&mut self) -> (Vec<ChronologicalFrameWireDto>, u64, bool) {
+        let start = self.end_index.saturating_sub(self.ring.len() as u64);
+        let truncated = std::mem::replace(&mut self.truncated, false);
+        (self.ring.drain(..).collect(), start, truncated)
+    }
+}
+
+impl Default for ChronoAccumulator {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -900,8 +972,7 @@ async fn run_single_ws_session(
     }
 
     let mut decimator = CadenceDecimator::new(BridgeTargetHz::Hz20);
-    let mut chrono_accum: VecDeque<ChronologicalFrameWireDto> =
-        VecDeque::with_capacity(MAX_CHRONOLOGICAL_ACCUM);
+    let mut chrono_accum = ChronoAccumulator::new();
     let mut last_rtt_ms: u64 = 0;
 
     let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
@@ -926,6 +997,7 @@ async fn run_single_ws_session(
                             &raw_text,
                             ws,
                             &mut decimator,
+                            &mut chrono_accum,
                             &mut last_rtt_ms,
                             shared_state,
                         )
@@ -967,12 +1039,14 @@ async fn run_single_ws_session(
             snap_res = snapshot_rx.recv() => {
                 match snap_res {
                     Ok(snap) => {
-                        push_chronological_capped(&mut chrono_accum, &snap.recent_chronological);
+                        chrono_accum.push(&snap);
 
                         if decimator.should_emit(snap.timestamp_us) {
-                            let drained_chrono: Vec<ChronologicalFrameWireDto> =
-                                chrono_accum.drain(..).collect();
-                            let bridge_frame = coalesce_and_convert_snapshot(&snap, drained_chrono);
+                            let (drained_chrono, chrono_start, chrono_truncated) =
+                                chrono_accum.drain();
+                            let mut bridge_frame = coalesce_and_convert_snapshot(&snap, drained_chrono);
+                            bridge_frame.chrono_seq_start = Some(chrono_start);
+                            bridge_frame.chrono_truncated = Some(chrono_truncated);
 
                             let env = OutboundTelemetrySnapshotEnvelope {
                                 msg_type: "TELEMETRY_SNAPSHOT",
@@ -1007,12 +1081,14 @@ async fn handle_inbound_text_frame(
     raw_text: &str,
     ws: &mut BufferedWsClient,
     decimator: &mut CadenceDecimator,
+    chrono: &mut ChronoAccumulator,
     last_rtt_ms: &mut u64,
     shared_state: &Arc<SharedAgentState>,
 ) -> Result<(), WsBridgeError> {
     match parse_inbound_cloud_message(raw_text) {
         Ok(InboundCloudMessage::RateControl(rc)) => {
             decimator.set_target_hz(rc.target_hz);
+            chrono.set_complete(rc.complete_chrono);
             shared_state.write_metrics(|m| {
                 m.target_hz = rc.target_hz.as_u8();
             });
