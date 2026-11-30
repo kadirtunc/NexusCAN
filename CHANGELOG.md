@@ -7,6 +7,7 @@ release and the app shows this file under **Help → Changelog**.
 ## [Unreleased]
 
 ### Added
+- **Connections dock: connected time.** A new column next to Bit Rate and Databases shows how long each bus has been connected (`H:MM:SS`). The time comes from the backend, so it survives a page reload and does not restart when you switch between Listen-Only and Active.
 - **Simulation: Gear indicator.** Add a Gear instrument from the palette to show the current gear (P, R, N, D, 1–6 …) as a large letter with the full gear strip beside it. Labels come from the signal's value table, or you can edit them in the Inspector.
 - **Simulation: Digital cockpit gauge.** Choose Digital cockpit in Gauge appearance for a segmented scale, a value marker and a large digital readout. Gauges can also read one OBD-II PID on demand through an armed Diagnostics connection.
 - **Simulation: More gauge designs.** Choose Semicircle for a sweeping arc with a centered readout, or Digital HUD for a large numeric display with a compact scale.
@@ -42,6 +43,7 @@ release and the app shows this file under **Help → Changelog**.
 - **RX and Bus Load indicators** refresh every 500 ms.
 
 ### Fixed
+- **Connections dock:** The **Switch to TX** label in the Mode column now stays inside its button.
 - **Trace scrolling.** Pause keeps the current viewport, and scrolling back while recording disengages auto-scroll.
 - **Connection indicators.** RX, TX and Load show zero when no CAN bus is connected.
 - **Receive multi-selection.** Copy every selected valid frame to TX, paste multiple frame lines, or remove the selected rows from the live Receive list.

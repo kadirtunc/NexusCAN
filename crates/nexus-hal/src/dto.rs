@@ -119,6 +119,10 @@ pub struct BusHealthDto {
     /// physical controller may still ACK frames: HMI must warn), `"virtual"` (vcan/mock).
     #[serde(default)]
     pub listen_only_enforcement: Option<String>,
+    /// Unix epoch milliseconds when the bus was connected; survives Listen-Only / Active mode
+    /// changes (channel reopen). `None` from older builds or when not connected.
+    #[serde(default)]
+    pub connected_at_ms: Option<u64>,
 }
 
 /// Decoded live signal sample keyed by dense `signal_id` (Plane 2 telemetry).

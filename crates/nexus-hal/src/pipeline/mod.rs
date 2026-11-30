@@ -130,6 +130,9 @@ pub(crate) struct ConnectedBusHandle {
     /// generic fallback). Written once by the io thread before it exits (cold path), read by the
     /// reaper after `shutdown()` joined that thread, for the `bus.hot_unplugged` details.
     disconnect_reason: Arc<Mutex<Option<String>>>,
+    /// Unix epoch ms of the user-visible connect; carried over when a mode change reopens the
+    /// channel so the HMI "connected for" counter does not restart.
+    connected_at_ms: u64,
 }
 
 /// What [`PipelineEngine::quiesce_bus_after_disarm`] waits on (cloned under the buses lock).
@@ -166,6 +169,7 @@ impl ConnectedBusHandle {
             tx_error_count: self.tx_errors.load(Ordering::Relaxed),
             rx_error_count: self.rx_errors.load(Ordering::Relaxed),
             listen_only_enforcement: self.listen_only_enforcement.map(|e| e.as_str().to_string()),
+            connected_at_ms: Some(self.connected_at_ms),
         }
     }
 
@@ -725,6 +729,9 @@ impl PipelineEngine {
             tx_epoch: Arc::clone(&self.tx_epoch),
             tx_in_flight,
             disconnect_reason,
+            connected_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
         })
     }
 
@@ -1226,6 +1233,7 @@ impl PipelineEngine {
                 channel,
                 target_armed,
             )?;
+            new_handle.connected_at_ms = old_handle.connected_at_ms;
             // The new bus is not in `buses` yet, so a Panic Stop / reset racing the reopen could
             // not disarm it. Re-check under the buses lock (Panic bumps the epoch BEFORE it takes
             // that lock): either we see the bump here, or Panic sees the inserted bus. Nobody can

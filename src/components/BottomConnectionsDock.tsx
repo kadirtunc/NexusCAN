@@ -1,5 +1,5 @@
 import { openContextMenu } from './ContextMenu';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Plus, Unplug } from 'lucide-react';
 import { BusStateBadge } from './BusStateBadge';
 import { describeTxError } from '../store/busTxControl';
@@ -26,6 +26,16 @@ import type { StatusBanner } from './TopBar';
 // ============================================================================
 // Interactive Multi-Bus Connections Dock & Classic Desktop Status Footer
 // ============================================================================
+
+/** `H:MM:SS` since `sinceMs`, `—` when not connected. */
+function formatConnectedFor(sinceMs: number | null, nowMs: number): string {
+  if (sinceMs === null) return '—';
+  const total = Math.max(0, Math.floor((nowMs - sinceMs) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  return `${h}:${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
+}
 
 export interface BottomConnectionsDockProps {
   devices: readonly DeviceDescriptorDto[];
@@ -87,6 +97,16 @@ export const BottomConnectionsDock: React.FC<BottomConnectionsDockProps> = ({
   }, [connState.profiles, connectedBusMap]);
 
   const connectedCount = connectedBusMap.size;
+
+  // 1 Hz clock for the "connected for" column; independent of the telemetry cadence so it
+  // keeps counting even when no snapshots arrive.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (connectedCount === 0) return undefined;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [connectedCount]);
 
   const handleDisconnectBus = async (busId: number): Promise<void> => {
     setBusyBusIds((prev) => new Set(prev).add(busId));
@@ -353,6 +373,8 @@ export const BottomConnectionsDock: React.FC<BottomConnectionsDockProps> = ({
               {/* Databases / Mode / Status sized for their widest content (TR header "Veritabanları",
                   "Switch to TX" button, "ERR-PASSIVE 128/127" badge) incl. the 2×8 px cell padding */}
               <col style={{ width: '104px' }} />
+              {/* Connected duration: TR header "Bağlı Süre" / up to "999:59:59" */}
+              <col style={{ width: '84px' }} />
               <col style={{ width: '112px' }} />
               <col style={{ width: '160px' }} />
               <col style={{ width: '50px' }} />
@@ -368,6 +390,7 @@ export const BottomConnectionsDock: React.FC<BottomConnectionsDockProps> = ({
                 <th className="font-sans">{t('rxtx.dock.colHardware')}</th>
                 <th className="font-sans">{t('rxtx.dock.colBitRate')}</th>
                 <th className="font-sans text-center">{t('rxtx.dock.colDatabases')}</th>
+                <th className="font-sans text-right">{t('rxtx.dock.colConnectedFor')}</th>
                 <th className="font-sans">{t('rxtx.dock.colMode')}</th>
                 <th className="font-sans">{t('rxtx.dock.colStatus')}</th>
                 <th className="text-right">{t('rxtx.dock.colOvr')}</th>
@@ -498,7 +521,14 @@ export const BottomConnectionsDock: React.FC<BottomConnectionsDockProps> = ({
                       </div>
                     </td>
 
-                    {/* 7. Mode */}
+                    {/* 7. Connected duration */}
+                    <td>
+                      <div className="pcan-cell pcan-cell-right text-[10px] text-[var(--text-secondary)]">
+                        {formatConnectedFor(row.isConnected ? bus?.connectedAtMs ?? null : null, nowMs)}
+                      </div>
+                    </td>
+
+                    {/* 8. Mode */}
                     <td>
                       <div className="pcan-cell font-sans" onClick={(e) => e.stopPropagation()}>
                         {row.isConnected && bus ? (
@@ -512,7 +542,7 @@ export const BottomConnectionsDock: React.FC<BottomConnectionsDockProps> = ({
                                 borderColor: 'var(--status-warn-border)',
                                 color: 'var(--status-warn)',
                               }}
-                              className="h-[18px] max-w-full truncate px-1.5 border text-[10px] font-semibold hover:border-warn cursor-pointer rounded-[1px]"
+                              className="h-[18px] max-w-full truncate px-1.5 border text-[10px] leading-none font-semibold hover:border-warn cursor-pointer rounded-[1px]"
                               title="Click to Switch to Active TX Armed"
                             >
                               {t('rxtx.dock.switchToTx')}
@@ -529,7 +559,7 @@ export const BottomConnectionsDock: React.FC<BottomConnectionsDockProps> = ({
                                 borderColor: bus.txArmed ? 'var(--status-warn)' : 'var(--border-strong)',
                                 color: bus.txArmed ? 'var(--status-warn)' : 'var(--text-muted)',
                               }}
-                              className="h-[18px] max-w-full truncate px-1.5 border text-[10px] font-semibold cursor-pointer rounded-[1px]"
+                              className="h-[18px] max-w-full truncate px-1.5 border text-[10px] leading-none font-semibold cursor-pointer rounded-[1px]"
                               title="Click to toggle TX Armed / Disarmed"
                             >
                               {bus.txArmed ? t('rxtx.dock.txArmed') : t('rxtx.dock.txDisarmed')}
@@ -543,7 +573,7 @@ export const BottomConnectionsDock: React.FC<BottomConnectionsDockProps> = ({
                       </div>
                     </td>
 
-                    {/* 8. Status */}
+                    {/* 9. Status */}
                     <td>
                       <div className="pcan-cell">
                         {row.isConnected && bus ? (
@@ -564,7 +594,7 @@ export const BottomConnectionsDock: React.FC<BottomConnectionsDockProps> = ({
                       </div>
                     </td>
 
-                    {/* 9. Overruns */}
+                    {/* 10. Overruns */}
                     <td>
                       <div
                         className={`pcan-cell pcan-cell-right ${
@@ -577,7 +607,7 @@ export const BottomConnectionsDock: React.FC<BottomConnectionsDockProps> = ({
                       </div>
                     </td>
 
-                    {/* 10. Bus Load Bar (pcanex7.png style) */}
+                    {/* 11. Bus Load Bar (pcanex7.png style) */}
                     <td>
                       <div className="pcan-cell">
                         {row.isConnected ? (

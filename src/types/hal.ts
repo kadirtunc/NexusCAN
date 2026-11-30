@@ -63,6 +63,8 @@ export interface BusHealthDto {
   rxErrorCount: number;
   /** `null` when the backend did not report it (older build / not connected). */
   listenOnlyEnforcement?: ListenOnlyEnforcementKind | null;
+  /** Unix epoch ms of the backend connect (kept across Listen-Only/Active switches); `null` from older builds. */
+  connectedAtMs?: number | null;
 }
 
 export interface SerialPortInfoDto {
