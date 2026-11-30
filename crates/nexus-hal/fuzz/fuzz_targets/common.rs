@@ -27,7 +27,9 @@ pub fn check_entries(entries: &[CompiledReplayEntry]) {
                 "classical dlc > 8"
             );
         }
-        let mask = if f.is_extended() {
+        // Error frames carry the SocketCAN error-class mask (CAN_ERR_MASK, 29 bits) in `arb_id`,
+        // not an identifier, and are never flagged extended.
+        let mask = if f.is_extended() || f.is_error() {
             EXT_CAN_ID_MASK
         } else {
             STD_CAN_ID_MASK
@@ -35,7 +37,7 @@ pub fn check_entries(entries: &[CompiledReplayEntry]) {
         assert_eq!(
             f.arb_id & !mask,
             0,
-            "arb_id carries bits outside the 11/29-bit mask"
+            "arb_id carries bits outside the 11/29-bit (or error-class) mask"
         );
         let _ = f.payload();
     }
