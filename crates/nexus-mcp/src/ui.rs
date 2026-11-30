@@ -205,6 +205,42 @@ pub struct PlotSignalsArgs {
     pub clear: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSimulationPanelArgs {
+    /// The DBC file name, including the .dbc extension, without a directory.
+    pub file_name: String,
+    /// Original DBC file bytes encoded as base64 (up to 2,000,000 characters).
+    pub content_base64: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSimulationPanelArgs {
+    /// Text of a `.nexuspanel.json` file: either `{"schemaVersion":1,"panel":{...}}` or a bare
+    /// SimulationPanelDto object. Non-empty, at most 1,000,000 characters.
+    pub panel_json: String,
+    /// Optional id of an existing panel to update in place (max 64 characters).
+    #[serde(default)]
+    pub replace_panel_id: Option<String>,
+    /// Optional DBC file name for the panel's target database, including the .dbc extension,
+    /// without a directory. Must be given together with dbc_content_base64.
+    #[serde(default)]
+    pub dbc_file_name: Option<String>,
+    /// Optional DBC file bytes encoded as base64 (up to 2,000,000 characters). Must be given
+    /// together with dbc_file_name.
+    #[serde(default)]
+    pub dbc_content_base64: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSimulationPanelArgs {
+    /// Id of the panel to export (max 64 characters). Omit to export the active panel.
+    #[serde(default)]
+    pub panel_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum NotifyLevel {
@@ -340,6 +376,89 @@ fn names(list: &Option<Vec<String>>, what: &str) -> Result<Vec<String>, ToolErro
             }
         })
         .collect()
+}
+
+fn check_dbc_payload(file_name: &str, content_base64: &str) -> Result<(), ToolError> {
+    let has_extension = file_name
+        .rsplit_once('.')
+        .is_some_and(|(stem, extension)| !stem.is_empty() && extension.eq_ignore_ascii_case("dbc"));
+    if !has_extension
+        || file_name.len() > 128
+        || file_name.contains(['/', '\\'])
+        || file_name.chars().any(char::is_control)
+    {
+        return Err(ToolError::new(
+            "Provide a .dbc file name without a directory",
+        ));
+    }
+    if content_base64.is_empty() || content_base64.len() > 2_000_000 {
+        return Err(ToolError::new(
+            "Provide non-empty base64 DBC content (up to 2,000,000 characters)",
+        ));
+    }
+    Ok(())
+}
+
+fn check_panel_id(id: &str, what: &str) -> Result<(), ToolError> {
+    if id.is_empty() || id.chars().count() > 64 || id.chars().any(char::is_control) {
+        return Err(ToolError::new(format!(
+            "{what} must be 1-64 characters without control characters"
+        )));
+    }
+    Ok(())
+}
+
+pub fn create_simulation_panel(a: &CreateSimulationPanelArgs) -> Result<UiRequest, ToolError> {
+    check_dbc_payload(&a.file_name, &a.content_base64)?;
+    Ok(req(
+        "create_simulation_panel",
+        json!({ "fileName": a.file_name, "contentBase64": a.content_base64 }),
+    ))
+}
+
+pub fn import_simulation_panel(a: &ImportSimulationPanelArgs) -> Result<UiRequest, ToolError> {
+    if a.panel_json.trim().is_empty() || a.panel_json.chars().count() > 1_000_000 {
+        return Err(ToolError::new(
+            "Provide non-empty panel_json (up to 1,000,000 characters)",
+        ));
+    }
+    match serde_json::from_str::<Value>(&a.panel_json) {
+        Ok(v) if v.is_object() => {}
+        Ok(_) => return Err(ToolError::new("panel_json must be a JSON object")),
+        Err(_) => return Err(ToolError::new("panel_json is not valid JSON")),
+    }
+    if let Some(id) = &a.replace_panel_id {
+        check_panel_id(id, "replace_panel_id")?;
+    }
+    let dbc = match (&a.dbc_file_name, &a.dbc_content_base64) {
+        (None, None) => Value::Null,
+        (Some(name), Some(content)) => {
+            check_dbc_payload(name, content)?;
+            json!({ "fileName": name, "contentBase64": content })
+        }
+        _ => {
+            return Err(ToolError::new(
+                "dbc_file_name and dbc_content_base64 must be provided together",
+            ))
+        }
+    };
+    let mut args = json!({ "panelJson": a.panel_json });
+    if let Some(id) = &a.replace_panel_id {
+        args["replacePanelId"] = json!(id);
+    }
+    if !dbc.is_null() {
+        args["dbc"] = dbc;
+    }
+    Ok(req("import_simulation_panel", args))
+}
+
+pub fn export_simulation_panel(a: &ExportSimulationPanelArgs) -> Result<UiRequest, ToolError> {
+    let mut args = json!({});
+    if let Some(id) = &a.panel_id {
+        check_panel_id(id, "panel_id")?;
+        args["panelId"] = json!(id);
+    }
+    Ok(req("export_simulation_panel", args))
 }
 
 pub fn plot_signals(a: &PlotSignalsArgs) -> Result<UiRequest, ToolError> {
@@ -515,6 +634,81 @@ mod tests {
             p.args,
             json!({ "add": ["Speed"], "remove": [], "clear": true })
         );
+    }
+
+    #[test]
+    fn panel_import_export_validation() {
+        let base = || ImportSimulationPanelArgs {
+            panel_json: r#"{"schemaVersion":1,"panel":{}}"#.into(),
+            replace_panel_id: None,
+            dbc_file_name: None,
+            dbc_content_base64: None,
+        };
+        let ok = import_simulation_panel(&base()).unwrap();
+        assert_eq!(ok.kind, "import_simulation_panel");
+        assert_eq!(ok.args, json!({ "panelJson": base().panel_json }));
+        let mut full = base();
+        full.replace_panel_id = Some("p1".into());
+        full.dbc_file_name = Some("a.dbc".into());
+        full.dbc_content_base64 = Some("YQ==".into());
+        assert_eq!(
+            import_simulation_panel(&full).unwrap().args,
+            json!({
+                "panelJson": base().panel_json,
+                "replacePanelId": "p1",
+                "dbc": { "fileName": "a.dbc", "contentBase64": "YQ==" }
+            })
+        );
+        for bad in [
+            ImportSimulationPanelArgs {
+                panel_json: " ".into(),
+                ..base()
+            },
+            ImportSimulationPanelArgs {
+                panel_json: format!("{{\"a\":\"{}\"}}", "x".repeat(1_000_000)),
+                ..base()
+            },
+            ImportSimulationPanelArgs {
+                panel_json: "[1]".into(),
+                ..base()
+            },
+            ImportSimulationPanelArgs {
+                panel_json: "nope".into(),
+                ..base()
+            },
+            ImportSimulationPanelArgs {
+                replace_panel_id: Some("x".repeat(65)),
+                ..base()
+            },
+            ImportSimulationPanelArgs {
+                dbc_file_name: Some("a.dbc".into()),
+                ..base()
+            },
+            ImportSimulationPanelArgs {
+                dbc_content_base64: Some("YQ==".into()),
+                ..base()
+            },
+        ] {
+            assert!(import_simulation_panel(&bad).is_err());
+        }
+        assert_eq!(
+            export_simulation_panel(&ExportSimulationPanelArgs { panel_id: None })
+                .unwrap()
+                .args,
+            json!({})
+        );
+        assert_eq!(
+            export_simulation_panel(&ExportSimulationPanelArgs {
+                panel_id: Some("p1".into())
+            })
+            .unwrap()
+            .args,
+            json!({ "panelId": "p1" })
+        );
+        assert!(export_simulation_panel(&ExportSimulationPanelArgs {
+            panel_id: Some(String::new())
+        })
+        .is_err());
     }
 
     #[test]

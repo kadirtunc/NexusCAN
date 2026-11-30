@@ -591,7 +591,7 @@ pub fn db_list(set: &DbSet, preset_files: &[String]) -> Value {
         "loaded_count": loaded.len(),
         "loaded": loaded,
         "preset_files": preset_files,
-        "note": "MCP cannot load databases; load them in the NexusCAN UI (Database panel / Connections).",
+        "note": "MCP cannot load active decoder databases. Bind them in the NexusCAN UI (Database panel / Connections).",
     });
     fit_array(&mut v, "/loaded", TRIM_BUDGET_BYTES);
     v

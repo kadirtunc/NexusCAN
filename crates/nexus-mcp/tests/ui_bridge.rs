@@ -166,6 +166,10 @@ async fn ui_tools_forward_validated_args() {
     .await;
     assert_eq!(v, json!({ "confirmed": true }));
 
+    let dbc_args = json!({ "fileName": "car.dbc", "contentBase64": "YQ==" });
+    let (err, _) = call(&client, "ui_create_simulation_panel", dbc_args.clone()).await;
+    assert!(!err);
+
     let calls = ui.calls();
     let kinds: Vec<&str> = calls.iter().map(|c| c.0.as_str()).collect();
     assert_eq!(
@@ -177,7 +181,8 @@ async fn ui_tools_forward_validated_args() {
             "trace_filter",
             "plot_signals",
             "notify",
-            "confirm"
+            "confirm",
+            "create_simulation_panel"
         ]
     );
     assert_eq!(calls[0].1, json!({}));
@@ -193,7 +198,173 @@ async fn ui_tools_forward_validated_args() {
     assert_eq!(calls[5].1["text"].as_str().unwrap().chars().count(), 201);
     assert_eq!(calls[0].2, Duration::from_secs(5));
     assert_eq!(calls[6].2, Duration::from_secs(60));
-    assert_eq!(handle.status().total_calls, 7);
+    assert_eq!(calls[7].1, dbc_args);
+    assert_eq!(handle.status().total_calls, 8);
+    let _ = client.cancel().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panel_import_export_forward_and_do_not_leak_to_audit() {
+    let ui = FakeUi::new(|kind, _, _| {
+        Ok(match kind {
+            "export_simulation_panel" => json!({ "schemaVersion": 1, "panel": { "id": "p1" } }),
+            _ => json!({ "ok": true }),
+        })
+    });
+    let (engine, handle, client) = setup("panel-io", Some(Arc::clone(&ui))).await;
+    let secret = "SECRET_PANEL_MARKER";
+    let panel_json = format!(r#"{{"schemaVersion":1,"panel":{{"name":"{secret}"}}}}"#);
+
+    let (err, _) = call(
+        &client,
+        "ui_import_simulation_panel",
+        json!({ "panelJson": panel_json }),
+    )
+    .await;
+    assert!(!err);
+    let (err, _) = call(
+        &client,
+        "ui_import_simulation_panel",
+        json!({
+            "panelJson": panel_json,
+            "replacePanelId": "p1",
+            "dbcFileName": "car.dbc",
+            "dbcContentBase64": "YQ=="
+        }),
+    )
+    .await;
+    assert!(!err);
+    let (err, v) = call(&client, "ui_export_simulation_panel", json!({})).await;
+    assert!(!err);
+    assert_eq!(v["schemaVersion"], json!(1));
+    let (err, _) = call(
+        &client,
+        "ui_export_simulation_panel",
+        json!({ "panelId": "p1" }),
+    )
+    .await;
+    assert!(!err);
+
+    let calls = ui.calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].0, "import_simulation_panel");
+    assert_eq!(calls[0].1, json!({ "panelJson": panel_json }));
+    assert_eq!(calls[1].0, "import_simulation_panel");
+    assert_eq!(
+        calls[1].1,
+        json!({
+            "panelJson": panel_json,
+            "replacePanelId": "p1",
+            "dbc": { "fileName": "car.dbc", "contentBase64": "YQ==" }
+        })
+    );
+    assert_eq!(calls[2].0, "export_simulation_panel");
+    assert_eq!(calls[2].1, json!({}));
+    assert_eq!(calls[3].1, json!({ "panelId": "p1" }));
+    assert_eq!(calls[0].2, Duration::from_secs(5));
+
+    let _ = client.cancel().await;
+    handle.shutdown().await;
+    let events = engine.snapshot_debug_events().events;
+    let import_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.title.contains("ui_import_simulation_panel"))
+        .collect();
+    assert!(!import_events.is_empty(), "import calls are audited");
+    for e in &events {
+        let dump = format!("{e:?}");
+        assert!(!dump.contains(secret), "panel content leaked to audit");
+        assert!(!dump.contains("YQ=="), "DBC content leaked to audit");
+    }
+    assert!(import_events
+        .iter()
+        .any(|e| format!("{e:?}").contains("panelJsonChars=")));
+}
+
+fn blob(bytes: usize) -> Value {
+    json!({ "schemaVersion": 1, "panel": { "pad": "x".repeat(bytes) } })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panel_export_has_its_own_larger_response_cap() {
+    let ui = FakeUi::new(|kind, args, _| {
+        Ok(match (kind, args["panelId"].as_str()) {
+            ("export_simulation_panel", Some("big")) => blob(250_000),
+            ("export_simulation_panel", _) => blob(60_000),
+            ("get_state", _) => blob(60_000),
+            _ => json!({ "ok": true }),
+        })
+    });
+    let (_e, handle, client) = setup("export-cap", Some(Arc::clone(&ui))).await;
+
+    let (err, v) = call(&client, "ui_export_simulation_panel", json!({})).await;
+    assert!(!err);
+    assert!(v.get("truncated").is_none(), "60 KB export must not be cut");
+    assert_eq!(v["panel"]["pad"].as_str().unwrap().len(), 60_000);
+
+    // Regression lock: any other tool keeps the 16 KB cap for the same payload size.
+    let (_, v) = call(&client, "ui_get_state", json!({})).await;
+    assert_eq!(v["truncated"], json!(true));
+
+    let (_, v) = call(
+        &client,
+        "ui_export_simulation_panel",
+        json!({ "panelId": "big" }),
+    )
+    .await;
+    assert_eq!(v["truncated"], json!(true));
+    assert!(v["error"].as_str().unwrap().contains("200000"));
+    let _ = client.cancel().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panel_export_audit_summary_is_validated() {
+    let ui = FakeUi::new(default_responder);
+    let (engine, handle, client) = setup("export-audit", Some(Arc::clone(&ui))).await;
+    let long_id = format!("LEAKLONG{}", "z".repeat(60));
+    let ctrl_id = "LEAKCTRL\u{7}\u{1b}[31m";
+    for id in [&long_id, ctrl_id] {
+        let (err, _) = call(
+            &client,
+            "ui_export_simulation_panel",
+            json!({ "panelId": id }),
+        )
+        .await;
+        assert!(err);
+    }
+    let ok_id = "p".repeat(64);
+    let (err, _) = call(
+        &client,
+        "ui_export_simulation_panel",
+        json!({ "panelId": ok_id }),
+    )
+    .await;
+    assert!(!err);
+    assert_eq!(ui.calls().len(), 1);
+    let _ = client.cancel().await;
+    handle.shutdown().await;
+    let dump = format!("{:?}", engine.snapshot_debug_events().events);
+    assert!(!dump.contains("LEAKLONG") && !dump.contains("LEAKCTRL"));
+    assert!(dump.contains("panelId=<invalid>"));
+    assert!(dump.contains(&format!("panelId={ok_id}")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panel_import_export_not_attached() {
+    let ui = FakeUi::new(default_responder);
+    ui.attached.store(false, Ordering::Relaxed);
+    let (_e, handle, client) = setup("panel-detached", Some(Arc::clone(&ui))).await;
+    for (tool, args) in [
+        ("ui_import_simulation_panel", json!({ "panelJson": "{}" })),
+        ("ui_export_simulation_panel", json!({})),
+    ] {
+        let (err, v) = call(&client, tool, args).await;
+        assert!(err);
+        assert_eq!(v, json!({ "error": UI_NOT_ATTACHED }));
+    }
+    assert!(ui.calls().is_empty());
     let _ = client.cancel().await;
     handle.shutdown().await;
 }
@@ -211,6 +382,36 @@ async fn invalid_args_are_rejected_before_reaching_the_ui() {
         ("ui_navigate", json!({ "view": "settings" })),
         ("ui_select_message", json!({ "arbId": "zz" })),
         ("ui_trace_filter", json!({ "ids": vec!["0x1"; 65] })),
+        (
+            "ui_create_simulation_panel",
+            json!({ "fileName": "../car.dbc", "contentBase64": "YQ==" }),
+        ),
+        ("ui_import_simulation_panel", json!({ "panelJson": "" })),
+        (
+            "ui_import_simulation_panel",
+            json!({ "panelJson": "not json" }),
+        ),
+        ("ui_import_simulation_panel", json!({ "panelJson": "[1]" })),
+        (
+            "ui_import_simulation_panel",
+            json!({ "panelJson": "{}", "dbcFileName": "car.dbc" }),
+        ),
+        (
+            "ui_import_simulation_panel",
+            json!({ "panelJson": "{}", "dbcContentBase64": "YQ==" }),
+        ),
+        (
+            "ui_import_simulation_panel",
+            json!({ "panelJson": "{}", "dbcFileName": "../car.dbc", "dbcContentBase64": "YQ==" }),
+        ),
+        (
+            "ui_import_simulation_panel",
+            json!({ "panelJson": "{}", "replacePanelId": "x".repeat(65) }),
+        ),
+        (
+            "ui_export_simulation_panel",
+            json!({ "panelId": "x".repeat(65) }),
+        ),
         ("ui_plot_signals", json!({})),
         ("ui_plot_signals", json!({ "add": vec!["s"; 17] })),
         ("ui_notify", json!({ "level": "error", "text": "x" })),
@@ -315,15 +516,22 @@ async fn ui_calls_are_rate_limited_and_audited() {
 async fn tool_list_annotations_and_schemas() {
     let (_e, handle, client) = setup("list", None).await;
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 47);
+    assert_eq!(tools.len(), 50);
     let get = |n: &str| tools.iter().find(|t| t.name == n).unwrap();
     let ann = |n: &str| get(n).annotations.clone().unwrap();
     assert_eq!(ann("ui_get_state").read_only_hint, Some(true));
+    assert_eq!(ann("ui_export_simulation_panel").read_only_hint, Some(true));
+    assert_eq!(
+        ann("ui_export_simulation_panel").destructive_hint,
+        Some(false)
+    );
     for n in [
         "ui_navigate",
         "ui_select_message",
         "ui_trace_filter",
         "ui_plot_signals",
+        "ui_create_simulation_panel",
+        "ui_import_simulation_panel",
         "ui_notify",
         "ui_confirm",
         "ui_request_bus_arm",

@@ -1,16 +1,25 @@
 import { t } from '../i18n';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type { UiRequestDto, UiStateSnapshot } from '../types/mcp';
-import type { MessageSchemaDto, SignalSchemaDto } from '../types/netdb';
-import { databaseStore } from '../store/databaseStore';
-import type { ExplorerSubTab } from '../store/databaseStore';
+import type { DatabaseSchemaDto, MessageSchemaDto, SignalSchemaDto } from '../types/netdb';
+import { databaseStore, makeCatalogDbId } from '../store/databaseStore';
+import type { ExplorerSubTab, ProjectDatabaseEntry } from '../store/databaseStore';
+import { bindingSignalKey, runPanelImport } from './simulationPanelImport';
 import { diagNavStore, type DiagSubTab } from '../store/diagNavStore';
 import { plotStore } from '../store/plotStore';
 import { traceSessionsStore } from '../store/traceSessionsStore';
 import { traceIdFilterStore } from '../store/traceIdFilterStore';
 import { mcpStore } from '../store/mcpStore';
 import { mcpUiOverlayStore } from '../store/mcpUiOverlayStore';
-import { isTauri } from './ipcClient';
+import { projectStore } from '../store/projectStore';
+import { connectionStore } from '../store/connectionStore';
+import { simulationPanelStore } from '../store/simulationPanelStore';
+import { workbenchStore } from '../store/workbenchStore';
+import { MAX_DB_FILES, MAX_PANELS } from '../utils/projectSanitize';
+import { buildLocalCatalogEntries } from '../components/simulation/desktopDbEntries';
+import { createClientUid, planDraftPanelFromSelectedDatabases } from '../components/simulation/virtualCanPacking';
+import type { SimulationPanelDto } from '../types/simulation';
+import { apiParseDatabaseSchema, isTauri } from './ipcClient';
 import {
   describeUiAction,
   formatTraceId,
@@ -18,6 +27,8 @@ import {
   type UiHost,
   type UiResponse,
 } from './mcpUiHandlers';
+
+let creatingSimulationPanel = false;
 
 function arbKey(arbId: number, isExtended: boolean): string {
   return `${isExtended ? 'EXT' : 'STD'}:${arbId >>> 0}`;
@@ -77,6 +88,68 @@ function findSignalByName(name: string): FoundSignal | null {
 
 function plottedNames(): string[] {
   return plotStore.getState().series.map((s) => s.signalName);
+}
+
+function schemaSignalKeys(schema: DatabaseSchemaDto): Set<string> {
+  return new Set(schema.signals.map((s) => bindingSignalKey({ messageKey: s.messageKey, signalName: s.name })));
+}
+
+interface PreparedCatalogDbc {
+  id: string;
+  entry: ProjectDatabaseEntry;
+  schema: DatabaseSchemaDto;
+  /** Adds the entry to the catalog unless it is already there with a parsed schema. */
+  commit(): void;
+}
+
+/** Validates + parses a DBC for the workspace catalog without mutating any store. Caller holds the import lock. */
+async function prepareCatalogDbc(fileName: string, contentBase64: string): Promise<PreparedCatalogDbc> {
+  const { projectId, hasActiveWorkspace } = projectStore.getState();
+  let bytes: string;
+  try {
+    bytes = atob(contentBase64);
+  } catch {
+    throw new Error('The DBC content is not valid base64');
+  }
+  if (!bytes.length) throw new Error('The DBC is empty');
+  const encodedBytes = btoa(bytes);
+  const sizeBytes = bytes.length;
+  const id = makeCatalogDbId(fileName);
+  const catalogEntry = () => databaseStore.getState().databases.find((entry) => entry.id === id);
+  const initialEntry = catalogEntry();
+  if (initialEntry && initialEntry.contentBase64 !== encodedBytes) {
+    throw new Error('A different DBC already uses this name. Provide a unique file name.');
+  }
+  const schema = initialEntry?.schema ?? await apiParseDatabaseSchema(fileName, encodedBytes);
+  const workspace = projectStore.getState();
+  if (workspace.projectId !== projectId || workspace.hasActiveWorkspace !== hasActiveWorkspace) {
+    throw new Error('The workspace changed while parsing the DBC');
+  }
+  const existing = catalogEntry();
+  if (existing && existing.contentBase64 !== encodedBytes) {
+    throw new Error('A different DBC already uses this name. Provide a unique file name.');
+  }
+  if (!existing && databaseStore.getState().databases.length >= MAX_DB_FILES) {
+    throw new Error('The workspace database catalog is full');
+  }
+  const entry: ProjectDatabaseEntry = existing ? { ...existing, schema } : {
+    id,
+    name: fileName.slice(0, -4),
+    fileName,
+    format: 'dbc',
+    contentBase64: encodedBytes,
+    sizeBytes,
+    uploadedAt: new Date().toISOString(),
+    schema,
+  };
+  return {
+    id,
+    entry,
+    schema,
+    commit() {
+      if (!existing?.schema) databaseStore.upsertDatabaseEntry(entry);
+    },
+  };
 }
 
 export const realUiHost: UiHost = {
@@ -166,6 +239,90 @@ export const realUiHost: UiHost = {
     }
     databaseStore.setActiveDocTab('plotter');
     return { plotSignals: plottedNames(), unknown };
+  },
+
+  async createSimulationPanel(fileName, contentBase64) {
+    if (creatingSimulationPanel) throw new Error('A Simulation panel import is already in progress');
+    creatingSimulationPanel = true;
+    try {
+      const prepared = await prepareCatalogDbc(fileName, contentBase64);
+      const { entry, id } = prepared;
+      if (simulationPanelStore.getState().panels.length >= MAX_PANELS) {
+        throw new Error('The workspace Simulation panel list is full');
+      }
+
+      const now = new Date().toISOString();
+      const catalog = buildLocalCatalogEntries([entry], connectionStore.getState().profiles);
+      const draft = planDraftPanelFromSelectedDatabases(catalog, new Set([id]));
+      if (draft.widgets.length === 0) {
+        throw new Error('The DBC has no usable signals for a Simulation panel');
+      }
+      const panel: SimulationPanelDto = {
+        id: createClientUid('pan'),
+        name: `${entry.name} Instruments`,
+        description: entry.fileName,
+        gridCols: 24,
+        rowHeightPx: 42,
+        targetDatabaseId: id,
+        widgets: draft.widgets,
+        generators: draft.generators,
+        createdAt: now,
+        updatedAt: now,
+      };
+      prepared.commit();
+      simulationPanelStore.upsertPanelFromCloud(panel);
+      projectStore.scheduleAutoSave();
+      workbenchStore.setSelection({ kind: 'panel', panelId: panel.id });
+      databaseStore.setActiveDocTab('panels');
+      return { panelId: panel.id, name: panel.name, widgetCount: panel.widgets.length };
+    } finally {
+      creatingSimulationPanel = false;
+    }
+  },
+
+  importSimulationPanel(args) {
+    return runPanelImport({
+      lock: {
+        tryAcquire() {
+          if (creatingSimulationPanel) return false;
+          creatingSimulationPanel = true;
+          return true;
+        },
+        release() {
+          creatingSimulationPanel = false;
+        },
+      },
+      maxPanels: MAX_PANELS,
+      getPanel: (id) => simulationPanelStore.getState().panels.find((p) => p.id === id),
+      panelCount: () => simulationPanelStore.getState().panels.length,
+      async prepareDbc(dbc) {
+        const p = await prepareCatalogDbc(dbc.fileName, dbc.contentBase64);
+        const signalKeys = schemaSignalKeys(p.schema);
+        return { databaseId: p.id, signalKeys, commit: p.commit };
+      },
+      databaseExists: (id) => databaseStore.getState().databases.some((d) => d.id === id),
+      signalKeys(databaseId) {
+        const schema = databaseStore.getState().databases.find((d) => d.id === databaseId)?.schema;
+        return schema ? schemaSignalKeys(schema) : null;
+      },
+      commitPanel(panel) {
+        simulationPanelStore.upsertPanelFromCloud(panel);
+        projectStore.scheduleAutoSave();
+        workbenchStore.setSelection({ kind: 'panel', panelId: panel.id });
+        databaseStore.setActiveDocTab('panels');
+      },
+      warn: (text) => mcpUiOverlayStore.pushToast('warn', text),
+      newId: createClientUid,
+      now: () => new Date().toISOString(),
+    }, args);
+  },
+
+  exportSimulationPanel(panelId) {
+    const st = simulationPanelStore.getState();
+    const id = panelId ?? st.activePanelId;
+    if (id === null) throw new Error('There is no Simulation panel to export');
+    if (!st.panels.some((p) => p.id === id)) throw new Error('Simulation panel not found');
+    return simulationPanelStore.exportPanelFile(id);
   },
 
   notify(level, text): void {

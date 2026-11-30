@@ -101,6 +101,8 @@ export const onbMcpTr = {
   'onb.mcp.tool.ui_plot_signals': 'Plotter\'a sinyal ekler / çıkarır (her biri en çok 16); yalnızca görüntü.',
   'onb.mcp.tool.ui_notify': 'Pencerede "Claude" etiketli kısa bir bildirim gösterir (info / warn / success, en çok 200 karakter).',
   'onb.mcp.tool.ui_confirm': 'Kullanıcıya pencerede evet / hayır sorusu sorar; 60 sn içinde yanıt gelmezse confirmed=false döner.',
+  'onb.mcp.tool.ui_import_simulation_panel': '.nexuspanel.json içeriğinden Simulation paneli ekler veya günceller (isteğe bağlı DBC ile); jeneratörler her zaman kapalı gelir, hiçbir şey gönderilmez.',
+  'onb.mcp.tool.ui_export_simulation_panel': 'Bir Simulation panelini (verilen veya aktif) .nexuspanel.json biçiminde döndürür; salt okunur.',
 };
 
 export const onbMcpEn: Record<keyof typeof onbMcpTr, string> = {
@@ -205,4 +207,6 @@ export const onbMcpEn: Record<keyof typeof onbMcpTr, string> = {
   'onb.mcp.tool.ui_plot_signals': 'Adds / removes signals in the Plotter (max 16 each); display only.',
   'onb.mcp.tool.ui_notify': 'Shows a short notification labelled "Claude" in the window (info / warn / success, up to 200 characters).',
   'onb.mcp.tool.ui_confirm': 'Asks the user a yes / no question in the window; returns confirmed=false if unanswered within 60 s.',
+  'onb.mcp.tool.ui_import_simulation_panel': 'Adds or updates a Simulation panel from .nexuspanel.json content (optionally with a DBC); generators always arrive disabled and nothing is transmitted.',
+  'onb.mcp.tool.ui_export_simulation_panel': 'Returns a Simulation panel (given or active) as .nexuspanel.json; read-only.',
 };

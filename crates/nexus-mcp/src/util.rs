@@ -248,15 +248,36 @@ pub fn fit_array(value: &mut Value, array_ptr: &str, budget: usize) -> usize {
 /// Final guard applied to every tool response: if it still exceeds [`MAX_RESPONSE_BYTES`] the
 /// payload is replaced by a small explanatory object with `"truncated": true`.
 pub fn enforce_cap(value: Value) -> String {
+    enforce_cap_at(value, MAX_RESPONSE_BYTES)
+}
+
+/// Response cap of `ui_export_simulation_panel` only. One Simulation panel (20+ widgets) easily
+/// exceeds [`MAX_RESPONSE_BYTES`], and the export is a single object that cannot be paged or
+/// narrowed. The source is the user's own panel in the desktop window (never the bus), so a
+/// larger, still bounded ceiling is acceptable. Every other tool keeps [`MAX_RESPONSE_BYTES`].
+pub const MAX_PANEL_EXPORT_BYTES: usize = 200_000;
+
+/// Response cap of `tool`: [`MAX_PANEL_EXPORT_BYTES`] for the panel export, else
+/// [`MAX_RESPONSE_BYTES`].
+pub fn response_cap(tool: &str) -> usize {
+    if tool == "ui_export_simulation_panel" {
+        MAX_PANEL_EXPORT_BYTES
+    } else {
+        MAX_RESPONSE_BYTES
+    }
+}
+
+/// [`enforce_cap`] with an explicit byte limit.
+pub fn enforce_cap_at(value: Value, cap: usize) -> String {
     let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string());
-    if text.len() <= MAX_RESPONSE_BYTES {
+    if text.len() <= cap {
         return text;
     }
     json!({
         "truncated": true,
         "error": format!(
             "response exceeded {} bytes and was dropped; narrow the request (smaller limit, time window or filter)",
-            MAX_RESPONSE_BYTES
+            cap
         ),
     })
     .to_string()

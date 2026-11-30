@@ -4,6 +4,8 @@ import type {
   UiStateSnapshot,
   UiView,
 } from '../types/mcp';
+import type { NexusSimulationPanelFileV1 } from '../types/simulation';
+import type { PanelImportArgs, PanelImportResult } from './simulationPanelImport';
 import type { DiagSubTab } from '../store/diagNavStore';
 import type { TraceIdEntry } from '../store/traceIdFilterStore';
 
@@ -24,6 +26,9 @@ export interface UiHost {
   /** `null` clears the filter. Returns the applied IDs as normalized strings. */
   setTraceFilter(ids: TraceIdEntry[] | null): string[] | null;
   plotSignals(add: string[], remove: string[], clear: boolean): { plotSignals: string[]; unknown: string[] };
+  createSimulationPanel?(fileName: string, contentBase64: string): Promise<{ panelId: string; name: string; widgetCount: number }>;
+  importSimulationPanel?(args: PanelImportArgs): Promise<PanelImportResult>;
+  exportSimulationPanel?(panelId: string | null): NexusSimulationPanelFileV1;
   notify(level: UiNotifyLevel, text: string): void;
   confirm(title: string, message: string, confirmLabel: string | null): Promise<boolean>;
   confirmBusArm?(busId: number, device: string, channel: string): Promise<boolean>;
@@ -155,6 +160,15 @@ export function describeUiAction(kind: string, args: unknown): { label: string; 
       const parts = [add > 0 ? `+${add}` : '', rem > 0 ? `-${rem}` : '', o.clear === true ? 'clear' : ''].filter(Boolean);
       return { label: 'Claude → Plotter', summary: `plot ${parts.join(' ') || 'show'}` };
     }
+    case 'create_simulation_panel':
+      return { label: 'MCP → Simulation', summary: 'create panel from DBC' };
+    case 'import_simulation_panel':
+      return {
+        label: 'MCP → Simulation',
+        summary: isStr(o.replacePanelId) && o.replacePanelId.length > 0 ? 'update panel' : 'import panel',
+      };
+    case 'export_simulation_panel':
+      return { label: 'MCP → Simulation', summary: 'export panel' };
     case 'notify':
       return { label: 'Claude → notify', summary: 'notify' };
     case 'confirm_bus_arm':
@@ -164,6 +178,16 @@ export function describeUiAction(kind: string, args: unknown): { label: string; 
     default:
       return { label: 'Claude → ?', summary: kind };
   }
+}
+
+function parseDbcArgs(o: Obj): { fileName: string; contentBase64: string } {
+  if (!isStr(o.fileName) || o.fileName.length > 128 || !/^[^/\\\x00-\x1f]+\.dbc$/i.test(o.fileName)) {
+    throw new Error('Provide a .dbc file name without a directory');
+  }
+  if (!isStr(o.contentBase64) || o.contentBase64.length === 0 || o.contentBase64.length > 2_000_000) {
+    throw new Error('Provide non-empty base64 DBC content (up to 2,000,000 characters)');
+  }
+  return { fileName: o.fileName, contentBase64: o.contentBase64 };
 }
 
 async function run(host: UiHost, kind: string, args: unknown): Promise<unknown> {
@@ -204,6 +228,37 @@ async function run(host: UiHost, kind: string, args: unknown): Promise<unknown> 
       const o = argObj(args);
       if (o.clear !== undefined && typeof o.clear !== 'boolean') throw new Error("'clear' must be a boolean");
       return host.plotSignals(optStrArray(o, 'add'), optStrArray(o, 'remove'), o.clear === true);
+    }
+    case 'create_simulation_panel': {
+      const o = argObj(args);
+      const dbc = parseDbcArgs(o);
+      if (!host.createSimulationPanel) throw new Error('Simulation panel creation is unavailable');
+      return host.createSimulationPanel(dbc.fileName, dbc.contentBase64);
+    }
+    case 'import_simulation_panel': {
+      const o = argObj(args);
+      if (!isStr(o.panelJson) || o.panelJson.trim().length === 0 || o.panelJson.length > 4_000_000) {
+        throw new Error("'panelJson' must be a non-empty string (up to 4,000,000 characters)");
+      }
+      if (o.replacePanelId !== undefined && o.replacePanelId !== null
+        && (!isStr(o.replacePanelId) || o.replacePanelId.length === 0 || o.replacePanelId.length > 128)) {
+        throw new Error("'replacePanelId' must be a non-empty string");
+      }
+      const dbc = o.dbc === undefined || o.dbc === null ? null : parseDbcArgs(argObj(o.dbc));
+      if (!host.importSimulationPanel) throw new Error('Simulation panel import is unavailable');
+      return host.importSimulationPanel({
+        panelJson: o.panelJson,
+        replacePanelId: isStr(o.replacePanelId) ? o.replacePanelId : null,
+        dbc,
+      });
+    }
+    case 'export_simulation_panel': {
+      const o = argObj(args);
+      if (o.panelId !== undefined && o.panelId !== null && (!isStr(o.panelId) || o.panelId.length === 0 || o.panelId.length > 128)) {
+        throw new Error("'panelId' must be a non-empty string");
+      }
+      if (!host.exportSimulationPanel) throw new Error('Simulation panel export is unavailable');
+      return host.exportSimulationPanel(isStr(o.panelId) ? o.panelId : null);
     }
     case 'notify': {
       const o = argObj(args);

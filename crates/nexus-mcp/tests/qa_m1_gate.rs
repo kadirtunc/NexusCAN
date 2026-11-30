@@ -1022,7 +1022,10 @@ async fn qa_curl_raw_jsonrpc_smoke() {
             "trace_signal_series",
             "trace_summary",
             "ui_confirm",
+            "ui_create_simulation_panel",
+            "ui_export_simulation_panel",
             "ui_get_state",
+            "ui_import_simulation_panel",
             "ui_navigate",
             "ui_notify",
             "ui_plot_signals",
@@ -1031,9 +1034,9 @@ async fn qa_curl_raw_jsonrpc_smoke() {
             "ui_trace_filter",
         ]
     );
-    assert_eq!(names.len(), 47);
+    assert_eq!(names.len(), 50);
     for (n, read_only, not_destructive) in &ro {
-        if n.starts_with("ui_") && n != "ui_get_state" {
+        if n.starts_with("ui_") && n != "ui_get_state" && n != "ui_export_simulation_panel" {
             assert!(!read_only, "{n}: readOnlyHint must be false");
             assert!(*not_destructive, "{n}: destructiveHint must be false");
         } else {

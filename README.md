@@ -166,7 +166,7 @@ claude mcp add --transport http nexuscan http://127.0.0.1:17800/mcp \
   --header "Authorization: Bearer <TOKEN>"
 ```
 
-**47 tools** across eight groups.
+**50 tools** across eight groups.
 
 | Group | Tools | What the assistant can do |
 | :--- | :---: | :--- |
@@ -177,7 +177,7 @@ claude mcp add --transport http nexuscan http://127.0.0.1:17800/mcp \
 | Reverse engineering | 6 | Heatmap status, bit series, correlation, Value Scan results, generate a DBC draft |
 | Workspace | 4 | Projects, trace comparison, Debug Console events |
 | Runs & flows | 4 | Workbench run history, flow library |
-| UI co-pilot | 8 | Read the UI state, switch tabs, select a message, set the Trace filter, add signals to the Plotter, show a notification, ask you a yes/no question, request Active Bus approval |
+| UI co-pilot | 11 | Read the UI state, switch tabs, select a message, set the Trace filter, add signals to the Plotter, create a Simulation panel from a DBC, import / export a Simulation panel (`.nexuspanel.json`, generators imported disabled), show a notification, ask you a yes/no question, request Active Bus approval |
 
 **Safety.** MCP can request **Arm Active Bus** for one connected channel. Each request requires fresh approval in the desktop app and preserves the saved connection profile. MCP tools cannot transmit CAN frames, run UDS services, flash, compute seed/keys, start a replay or write files. The server binds to `127.0.0.1` only, requires a fresh random token on every start, rejects non-loopback `Host`/`Origin`, logs every call to the Debug Console (category `MCP`) and redacts SecurityAccess / Authentication data. It stops when the main window closes. Click ⓘ in the MCP panel for the full tool list with descriptions.
 

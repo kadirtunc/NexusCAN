@@ -163,7 +163,7 @@ claude mcp add --transport http nexuscan http://127.0.0.1:17800/mcp \
   --header "Authorization: Bearer <TOKEN>"
 ```
 
-Sekiz grupta **47 araç** var:
+Sekiz grupta **50 araç** var:
 
 | Grup | Araç | Asistan ne yapabiliyor |
 | :--- | :---: | :--- |
@@ -174,7 +174,7 @@ Sekiz grupta **47 araç** var:
 | Reverse Engineering | 6 | Heatmap durumu, bit serileri, korelasyon, Value Scan sonuçları, DBC taslağı üretme |
 | Workspace | 4 | Projeler, trace karşılaştırma, Debug Console olayları |
 | Runs & Flows | 4 | Workbench çalıştırma geçmişi, flow kütüphanesi |
-| UI Co-pilot | 8 | Arayüz durumunu okuma, sekme değiştirme, mesaj seçme, Trace filtresi, Plotter'a sinyal ekleme, bildirim gösterme, size evet/hayır sorusu sorma, Active Bus onayı isteme |
+| UI Co-pilot | 11 | Arayüz durumunu okuma, sekme değiştirme, mesaj seçme, Trace filtresi, Plotter'a sinyal ekleme, DBC'den Simulation paneli oluşturma, Simulation panelini içe / dışa aktarma (`.nexuspanel.json`, generator'lar devre dışı içe aktarılır), bildirim gösterme, size evet/hayır sorusu sorma, Active Bus onayı isteme |
 
 **Güvenlik.** MCP, bağlı tek bir kanal için **Arm Active Bus** isteği gönderebilir. Her istek için masaüstü uygulamasında yeniden onay gerekir ve kayıtlı bağlantı profili korunur. MCP araçları CAN frame'i gönderemez, UDS servisi çalıştıramaz, flash yapamaz, seed/key hesaplayamaz, replay başlatamaz veya dosya yazamaz. Sunucu yalnızca `127.0.0.1`'i dinliyor, her başlatmada yeni ve rastgele bir token istiyor, loopback olmayan `Host`/`Origin` başlıklarını reddediyor. Her çağrı Debug Console'a (`MCP` kategorisi) yazılıyor, SecurityAccess / Authentication verisi gizleniyor. Ana pencere kapanınca sunucu da duruyor. Açıklamalarıyla tam araç listesi için MCP panelindeki ⓘ butonuna tıklayın.
 

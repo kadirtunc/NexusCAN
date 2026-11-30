@@ -9,11 +9,15 @@ use crate::dbsel::DbSet;
 use crate::tools_db;
 use crate::tools_trace::{self, QueryArgs, TraceCache};
 use crate::ui::{
-    self, ConfirmArgs, NavigateArgs, NotifyArgs, PlotSignalsArgs, SelectMessageArgs,
+    self, ConfirmArgs, CreateSimulationPanelArgs, ExportSimulationPanelArgs,
+    ImportSimulationPanelArgs, NavigateArgs, NotifyArgs, PlotSignalsArgs, SelectMessageArgs,
     TraceFilterArgs, UiBridge, UiRateLimiter, UiRequest, UI_MAX_CALLS_PER_SEC, UI_NOT_ATTACHED,
     UI_TIMEOUT,
 };
-use crate::util::{clip, enforce_cap, ToolError, ToolResult, ERROR_CLIP_CHARS, MAX_RESPONSE_BYTES};
+use crate::util::{
+    clip, enforce_cap, enforce_cap_at, response_cap, ToolError, ToolResult, ERROR_CLIP_CHARS,
+    MAX_RESPONSE_BYTES,
+};
 use nexus_hal::pipeline::PipelineEngine;
 use parking_lot::Mutex;
 use rmcp::{
@@ -152,10 +156,13 @@ REVERSE ENGINEERING (read-only, needs RE running in the app): re_status, re_scan
 re_row_detail, re_series and re_correlate (targets must already be focused by the user), and \
 re_dbc_generate (returns DBC text, saves nothing). UI CO-PILOT (needs the desktop window open): ui_get_state reads what the user sees; \
 ui_navigate, ui_select_message, ui_trace_filter and ui_plot_signals change only what is displayed; \
+ui_create_simulation_panel imports supplied DBC bytes into the desktop catalog and opens a Simulation draft in Design mode; \
+ui_import_simulation_panel opens a .nexuspanel.json panel in Design mode with generators disabled; \
+ui_export_simulation_panel reads a panel back as a .nexuspanel.json object; \
 ui_notify shows a short message; ui_confirm asks the user a yes/no question - use it before any \
 multi-step UI change the user did not explicitly request. ui_request_bus_arm asks the desktop operator \
 to arm one connected bus for this session. SAFETY: no tool can transmit frames, run UDS/diagnostic \
-requests, flash ECUs, start replays or load databases. \
+requests, flash ECUs, start replays or bind a database to a live bus. \
 Responses are capped at ~16 KB; when \"truncated\" is true, narrow the request.";
 
 // ─── Tool input schemas ─────────────────────────────────────────────────────
@@ -323,6 +330,21 @@ fn s64(s: &str) -> String {
     clip(s, 64)
 }
 
+/// Audit text of `ui_export_simulation_panel`: only the validated panel id (≤64 characters, no
+/// control characters); an invalid id is never echoed.
+fn export_audit_summary(request: &Result<UiRequest, ToolError>) -> String {
+    match request {
+        Ok(r) => format!(
+            "panelId={}",
+            r.args
+                .get("panelId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-")
+        ),
+        Err(_) => "panelId=<invalid>".to_string(),
+    }
+}
+
 mod diag;
 mod live;
 mod re;
@@ -403,7 +425,7 @@ impl NexusMcpServer {
             );
         })
         .await;
-        Ok(to_call_result(outcome))
+        Ok(to_call_result_capped(outcome, response_cap(tool)))
     }
 }
 
@@ -502,12 +524,17 @@ struct BusArmArgs {
 
 /// JSON text result; errors as `{ "error": ... }` tool errors. Both paths are size-capped.
 fn to_call_result(outcome: ToolResult) -> CallToolResult {
+    to_call_result_capped(outcome, MAX_RESPONSE_BYTES)
+}
+
+fn to_call_result_capped(outcome: ToolResult, cap: usize) -> CallToolResult {
     match outcome {
-        Ok(value) => CallToolResult::success(vec![ContentBlock::text(enforce_cap(value))]),
+        Ok(value) => CallToolResult::success(vec![ContentBlock::text(enforce_cap_at(value, cap))]),
         // Error messages are already clipped (`ToolError::new`); the cap is enforced here too
         // so no error path can exceed the response limit (MCP-QA-01).
-        Err(e) => CallToolResult::error(vec![ContentBlock::text(enforce_cap(
+        Err(e) => CallToolResult::error(vec![ContentBlock::text(enforce_cap_at(
             json!({ "error": e.0 }),
+            cap,
         ))]),
     }
 }
@@ -720,7 +747,7 @@ impl NexusMcpServer {
 
     #[tool(
         name = "db_list",
-        description = "List every signal database loaded in NexusCAN: the global database and each bus-bound database (scope, bus_id, name, format, message/signal/ECU counts, diagnostic count), plus the names of the built-in preset database files. MCP cannot load databases; the user loads them in the NexusCAN UI.",
+        description = "List every signal database loaded in NexusCAN: the global database and each bus-bound database (scope, bus_id, name, format, message/signal/ECU counts, diagnostic count), plus the names of the built-in preset database files. This tool lists active decoder databases. Use ui_create_simulation_panel to create a desktop panel from supplied DBC bytes.",
         annotations(
             title = "List databases",
             read_only_hint = true,
@@ -927,6 +954,72 @@ impl NexusMcpServer {
     }
 
     #[tool(
+        name = "ui_create_simulation_panel",
+        description = "Create and open an editable Simulation draft in NexusCAN from a DBC file name and base64 file bytes. Requires the desktop window. Adds the DBC to the local catalog and opens the panel in Design mode.",
+        annotations(
+            title = "UI: create Simulation panel",
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn ui_create_simulation_panel(
+        &self,
+        Parameters(a): Parameters<CreateSimulationPanelArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let summary = format!("dbcBase64Chars={}", a.content_base64.len());
+        self.run_ui(
+            "ui_create_simulation_panel",
+            summary,
+            ui::create_simulation_panel(&a),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "ui_import_simulation_panel",
+        description = "Import a Simulation panel from .nexuspanel.json text (NexusSimulationPanelFileV1 {schemaVersion:1,panel:{...}} or a bare panel object, up to 1,000,000 characters) and open it in Design mode. Optional replacePanelId updates that panel in place; optional dbc_file_name + dbc_content_base64 (given together) add the panel's target DBC to the local catalog. For safety all generators are imported DISABLED. Requires the desktop window. Sends no CAN frames and cannot reach the bus.",
+        annotations(
+            title = "UI: import Simulation panel",
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn ui_import_simulation_panel(
+        &self,
+        Parameters(a): Parameters<ImportSimulationPanelArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let summary = format!("panelJsonChars={}", a.panel_json.len());
+        self.run_ui(
+            "ui_import_simulation_panel",
+            summary,
+            ui::import_simulation_panel(&a),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "ui_export_simulation_panel",
+        description = "Export a Simulation panel from the NexusCAN window as a NexusSimulationPanelFileV1 object ({schemaVersion:1,panel:{...}}). Give panel_id, or omit it to export the active panel. Read-only; requires the desktop window. Unlike other tools (16 KB cap), this response may be up to 200,000 bytes; a larger export is dropped and returns {truncated:true}.",
+        annotations(
+            title = "UI: export Simulation panel",
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn ui_export_simulation_panel(
+        &self,
+        Parameters(a): Parameters<ExportSimulationPanelArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let request = ui::export_simulation_panel(&a);
+        let summary = export_audit_summary(&request);
+        self.run_ui("ui_export_simulation_panel", summary, request)
+            .await
+    }
+
+    #[tool(
         name = "ui_notify",
         description = "Show a short notification labelled \"Claude\" in the NexusCAN window (level info|warn|success, text up to 200 characters). Use sparingly to tell the user what you found or changed.",
         annotations(
@@ -1002,6 +1095,7 @@ impl NexusMcpServer {
 /// offending value verbatim and never pass through `run()` / `enforce_cap`.
 fn sanitize_call_response(
     res: Result<CallToolResponse, ErrorData>,
+    cap: usize,
 ) -> Result<CallToolResponse, ErrorData> {
     match res {
         Ok(CallToolResponse::Complete(mut r)) => {
@@ -1010,7 +1104,7 @@ fn sanitize_call_response(
                     if t.text.starts_with(RMCP_ARG_ERROR_PREFIX) {
                         // Re-shape into our `{ "error": ... }` format, clipped.
                         t.text = json!({ "error": clip(&t.text, ERROR_CLIP_CHARS) }).to_string();
-                    } else if t.text.len() > MAX_RESPONSE_BYTES {
+                    } else if t.text.len() > cap {
                         t.text = enforce_cap(json!({ "error": clip(&t.text, ERROR_CLIP_CHARS) }));
                     }
                 }
@@ -1043,8 +1137,9 @@ impl ServerHandler for NexusMcpServer {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let cap = response_cap(&request.name);
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        sanitize_call_response(self.tool_router.call(tcc).await)
+        sanitize_call_response(self.tool_router.call(tcc).await, cap)
     }
 
     fn get_info(&self) -> ServerConfig {
