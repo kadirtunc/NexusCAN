@@ -44,6 +44,8 @@ release and the app shows this file under **Help → Changelog**.
 
 ### Fixed
 - **Connections dock:** The **Switch to TX** label in the Mode column now stays inside its button.
+- **Transmit: smooth Count.** The Count column of periodic messages now updates every frame instead of jumping in steps.
+- **Top bar: steady TX/s.** TX/s now refreshes every 500 ms, the same as RX/s.
 - **Trace scrolling.** Pause keeps the current viewport, and scrolling back while recording disengages auto-scroll.
 - **Connection indicators.** RX, TX and Load show zero when no CAN bus is connected.
 - **Receive multi-selection.** Copy every selected valid frame to TX, paste multiple frame lines, or remove the selected rows from the live Receive list.

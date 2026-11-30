@@ -837,11 +837,17 @@ export const ReceiveTransmitView: React.FC<ReceiveTransmitViewProps> = ({
     };
   }, []);
 
-  // Poll backend periodic TX jobs every 250ms while any periodic TX entry is enabled
+  // Poll backend periodic TX jobs once per display frame (60 Hz cadence) while any periodic TX
+  // entry is enabled, so the Count column follows the backend `sentCount` smoothly. At most one
+  // `cmd_list_periodic_tx` is in flight; frames that land while it is pending are skipped.
   const anyPeriodicActive = txState.entries.some((e) => e.periodicEnabled);
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false;
+    let rafId = 0;
     const syncJobs = async (): Promise<void> => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const jobs = await apiListPeriodicTx();
         if (!cancelled) {
@@ -849,20 +855,22 @@ export const ReceiveTransmitView: React.FC<ReceiveTransmitViewProps> = ({
         }
       } catch {
         // Ignore transient offline errors
+      } finally {
+        inFlight = false;
       }
     };
     void syncJobs();
-    if (!anyPeriodicActive) {
-      return () => {
-        cancelled = true;
+    if (anyPeriodicActive) {
+      const tick = (): void => {
+        if (cancelled) return;
+        void syncJobs();
+        rafId = window.requestAnimationFrame(tick);
       };
+      rafId = window.requestAnimationFrame(tick);
     }
-    const timer = window.setInterval(() => {
-      void syncJobs();
-    }, 250);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.cancelAnimationFrame(rafId);
     };
   }, [anyPeriodicActive, panicCounter]);
 

@@ -589,8 +589,8 @@ export function useTelemetryHeader(): TelemetryHeaderSlice {
 const TELEMETRY_INDICATOR_INTERVAL_MS = 500;
 
 function readTelemetryIndicators() {
-  const { fpsRx, estimatedBusLoadPct } = telemetryStore.getHeaderSlice();
-  return { fpsRx, estimatedBusLoadPct };
+  const { fpsRx, fpsTx, estimatedBusLoadPct } = telemetryStore.getHeaderSlice();
+  return { fpsRx, fpsTx, estimatedBusLoadPct };
 }
 
 /** Samples display indicators independently of the live telemetry subscription. */
@@ -601,7 +601,9 @@ export function useTelemetryIndicators() {
     const timer = window.setInterval(() => {
       const next = readTelemetryIndicators();
       setIndicators((previous) =>
-        previous.fpsRx === next.fpsRx && previous.estimatedBusLoadPct === next.estimatedBusLoadPct
+        previous.fpsRx === next.fpsRx &&
+        previous.fpsTx === next.fpsTx &&
+        previous.estimatedBusLoadPct === next.estimatedBusLoadPct
           ? previous
           : next,
       );

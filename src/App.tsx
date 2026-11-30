@@ -74,7 +74,7 @@ export const App: React.FC = () => {
   useEffect(installBusDatabaseAutoSync, []);
   const dbState = useDatabaseStore();
   const header = useTelemetryHeader();
-  const { fpsRx, estimatedBusLoadPct } = useTelemetryIndicators();
+  const { fpsRx, fpsTx, estimatedBusLoadPct } = useTelemetryIndicators();
   const projState = useProjectStore();
   const connState = useConnectionStore();
   const txState = useTransmitStore();
@@ -1081,7 +1081,7 @@ export const App: React.FC = () => {
                 <div className="inline-flex items-center gap-1 px-2 border-l border-[var(--border-grid)]">
                   <span className="text-[var(--text-muted)]">{t('shell.app.telemetryTx')}</span>
                   <span className="inline-block w-[9ch] text-right font-mono tabular-nums text-[var(--text-primary)]">
-                    {Math.round(hasLiveBus ? header.fpsTx : 0).toLocaleString('en-US')}/s
+                    {Math.round(hasLiveBus ? fpsTx : 0).toLocaleString('en-US')}/s
                   </span>
                 </div>
                 <div className="inline-flex items-center gap-1 pl-2 border-l border-[var(--border-grid)]">
