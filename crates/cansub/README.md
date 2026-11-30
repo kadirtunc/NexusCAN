@@ -1,6 +1,6 @@
 # cansub-rs
 
-Rust SDK for **CSS Electronics CANsub.2 / CANsub.4** CAN / CAN-FD interfaces (USB CDC-NCM and Ethernet).
+Rust SDK for **CSS Electronics [CANsub.2](https://www.csselectronics.com/products/can-fd-usb-interface-ethernet-cansub-2) / [CANsub.4](https://www.csselectronics.com/products/can-bus-interface-usb-ethernet-cansub-4)** CAN / CAN-FD interfaces (USB CDC-NCM and Ethernet).
 
 > Status: pre-release, not yet published. Unofficial; crate name pending approval by CSS Electronics.
 
