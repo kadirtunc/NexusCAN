@@ -7,7 +7,7 @@ release and the app shows this file under **Help → Changelog**.
 ## [Unreleased]
 
 ### Developer
-- **CI:** Pushes that change only Markdown, `docs/`, `planning/`, `.claude/` or `skills-lock.json` no longer run CI or publish a release.
+- **CI:** Pushes and pull requests that change only Markdown, `docs/`, `planning/`, `.claude/` or `skills-lock.json` skip the build/test matrix and the release. Branch rules now require the single `CI result` check, which passes for skipped documentation-only runs.
 
 ## [0.1.0 build 51] — 2026-11-30
 

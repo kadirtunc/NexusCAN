@@ -8,15 +8,6 @@ name: CI
 on:
   push:
     branches: [main, development]
-    # A push that changes ONLY these files runs no checks and makes no release (a push to main
-    # is the release path). Any other changed file in the same push runs everything as usual.
-    # CHANGELOG.md is bundled into Help > Changelog; a changelog-only push ships with the next release.
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - 'planning/**'
-      - '.claude/**'
-      - 'skills-lock.json'
   pull_request:
     branches: [main, development]
 
@@ -32,8 +23,38 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  # Documentation-only changes skip the build/test matrix and the release. A push or pull request
+  # whose changed files ALL match DOCS_ONLY_RE runs nothing but this job and `ci-result`; any other
+  # changed file runs everything. Unknown ranges (new branch, force push, diff error) count as code.
+  # CHANGELOG.md is bundled into Help > Changelog; a changelog-only push ships with the next release.
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          DOCS_ONLY_RE: '(\.md$|^docs/|^planning/|^\.claude/|^skills-lock\.json$)'
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          code=true
+          if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ] \
+             && files=$(git diff --name-only "$BASE" "$GITHUB_SHA"); then
+            echo "$files"
+            if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -Evq "$DOCS_ONLY_RE"; then
+              code=false
+            fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   rust:
     name: rust (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -118,6 +139,8 @@ jobs:
 
   tauri:
     name: tauri (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -246,6 +269,25 @@ jobs:
 
   # Publishes a GitHub Release with ready-to-run binaries for every push to main, but only after the
   # full rust + tauri gate is green on all three OSes (no second build: reuses the tauri job's bundles).
+  # Single required status check for branch rulesets: passes when the matrix succeeded or was
+  # skipped as documentation-only; fails if the change detection or any matrix job failed/cancelled.
+  ci-result:
+    name: CI result
+    if: always()
+    needs: [changes, rust, tauri]
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          RUST: ${{ needs.rust.result }}
+          TAURI: ${{ needs.tauri.result }}
+        run: |
+          echo "changes=$CHANGES rust=$RUST tauri=$TAURI"
+          [ "$CHANGES" = success ] || exit 1
+          for r in "$RUST" "$TAURI"; do
+            case "$r" in success|skipped) ;; *) exit 1 ;; esac
+          done
+
   release:
     name: release (GitHub Releases)
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
