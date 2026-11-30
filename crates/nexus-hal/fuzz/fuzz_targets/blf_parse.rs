@@ -1,7 +1,7 @@
 //! BLF bytes -> parse -> structural invariants -> DTO roundtrip -> encode -> reparse (roundtrip assert).
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use nexus_hal::pipeline::blf::{encode_blf_bytes, parse_blf_bytes};
+use nexus_trace::{encode_blf_bytes, parse_blf_bytes};
 
 #[path = "common.rs"]
 mod common;

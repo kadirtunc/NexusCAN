@@ -377,6 +377,7 @@ dependencies = [
  "mdns-sd",
  "proptest",
  "rcgen",
+ "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -1524,8 +1525,6 @@ dependencies = [
  "base64 0.22.1",
  "cansub-rs",
  "crossbeam-channel",
- "falcon_mdf",
- "flate2",
  "futures-lite",
  "getrandom 0.3.4",
  "indexmap",
@@ -1534,6 +1533,7 @@ dependencies = [
  "nexus-netdb",
  "nexus-protocols",
  "nexus-seedkey-native",
+ "nexus-trace",
  "nix 0.29.0",
  "nusb",
  "parking_lot",
@@ -1620,6 +1620,16 @@ dependencies = [
  "nexus-protocols",
  "nexus-seedkey-host",
  "serde_json",
+]
+
+[[package]]
+name = "nexus-trace"
+version = "0.1.0"
+dependencies = [
+ "falcon_mdf",
+ "flate2",
+ "nexus-core",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

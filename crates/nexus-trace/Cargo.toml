@@ -1,0 +1,20 @@
+[package]
+name = "nexus-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-independent CAN / CAN-FD trace-file parsers (.trc, .asc, candump .log, .csv, .blf, .mf4) shared by the NexusCAN desktop (via nexus-hal) and the NexusCANCloud WASM ingestion worker"
+
+[features]
+default = ["mf4"]
+# ASAM MDF4 reader (falcon_mdf). On for the desktop; the NexusCANCloud wasm build decides itself.
+mf4 = ["dep:falcon_mdf"]
+
+[dependencies]
+nexus-core = { workspace = true }
+flate2 = { workspace = true }
+falcon_mdf = { version = "0.7.2", default-features = false, optional = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

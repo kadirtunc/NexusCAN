@@ -2,7 +2,7 @@
 //! content-based format detection) -> invariants -> DTO roundtrip.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use nexus_hal::pipeline::replay::parse_trace_entries_from_bytes;
+use nexus_trace::parse_trace_entries_from_bytes;
 
 #[path = "common.rs"]
 mod common;

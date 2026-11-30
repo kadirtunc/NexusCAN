@@ -4,8 +4,8 @@
 use libfuzzer_sys::fuzz_target;
 use nexus_hal::pipeline::replay::{
     compile_chronological_frames, entries_to_chronological_dtos, parse_trace_bytes,
-    parse_trace_text,
 };
+use nexus_trace::parse_trace_text;
 
 #[path = "common.rs"]
 mod common;

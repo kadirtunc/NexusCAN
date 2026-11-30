@@ -1,4 +1,4 @@
-# cargo-fuzz harness for the nexus-hal trace parsers (WP-6). NOT part of the stable workspace build:
+# cargo-fuzz harness for the trace parsers (WP-6): `nexus-trace` parsers + `nexus-hal` DTO plane. NOT part of the stable workspace build:
 # this directory has its own `[workspace]` and requires a nightly toolchain. See README.md.
 [package]
 name = "nexus-hal-fuzz"
@@ -12,6 +12,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 nexus-hal = { path = ".." }
+# The parsers live in `nexus-trace` (re-exported by nexus-hal); the targets call them directly.
+nexus-trace = { path = "../../nexus-trace" }
 nexus-core = { path = "../../nexus-core" }
 
 # Standalone workspace so the root `crates/*` workspace never builds (or locks) this crate.

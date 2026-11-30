@@ -2,10 +2,8 @@
 #![allow(dead_code)]
 
 use nexus_core::{EXT_CAN_ID_MASK, MAX_CAN_FD_DLC, MAX_CLASSICAL_CAN_DLC, STD_CAN_ID_MASK};
-use nexus_hal::pipeline::replay::{
-    compile_chronological_frames, entries_to_chronological_dtos, CompiledReplayEntry,
-    SYNTHETIC_TRACE_ORIGIN_US,
-};
+use nexus_hal::pipeline::replay::{compile_chronological_frames, entries_to_chronological_dtos};
+use nexus_trace::{CompiledReplayEntry, SYNTHETIC_TRACE_ORIGIN_US};
 
 /// Every parser must return origin-normalized, chronologically sorted, well-formed frames.
 pub fn check_entries(entries: &[CompiledReplayEntry]) {

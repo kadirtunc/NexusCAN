@@ -17,6 +17,7 @@ repository = "https://github.com/NexusCAN/NexusCAN"
 nexus-core = { path = "crates/nexus-core" }
 nexus-netdb = { path = "crates/nexus-netdb" }
 nexus-hal = { path = "crates/nexus-hal" }
+nexus-trace = { path = "crates/nexus-trace" }
 nexus-cloud = { path = "crates/nexus-cloud" }
 nexus-protocols = { path = "crates/nexus-protocols" }
 nexus-seedkey-native = { path = "crates/nexus-seedkey-native" }

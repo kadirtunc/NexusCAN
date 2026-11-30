@@ -5,8 +5,8 @@
 
 use flate2::read::ZlibDecoder;
 use nexus_core::{CanIdKey, RawCanFrame, FLAG_ESI, FLAG_TX};
-use nexus_hal::pipeline::blf::{encode_blf_bytes, parse_blf_bytes, BLF_FILE_HEADER_SIZE};
-use nexus_hal::pipeline::replay::{CompiledReplayEntry, SYNTHETIC_TRACE_ORIGIN_US};
+use nexus_trace::blf::{encode_blf_bytes, parse_blf_bytes, BLF_FILE_HEADER_SIZE};
+use nexus_trace::{CompiledReplayEntry, SYNTHETIC_TRACE_ORIGIN_US};
 use std::io::Read;
 
 fn entry(rel_us: u64, mut frame: RawCanFrame, tx: bool) -> CompiledReplayEntry {
