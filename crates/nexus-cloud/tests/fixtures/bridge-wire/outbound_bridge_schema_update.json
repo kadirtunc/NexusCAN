@@ -1,0 +1,781 @@
+{
+  "direction": "outbound",
+  "frame": {
+    "activeDbName": "pack.dbc",
+    "schema": {
+      "ecus": [
+        {
+          "comment": null,
+          "name": "BMS",
+          "rxMessageKeys": [
+            "STD:0x100"
+          ],
+          "txMessageKeys": [
+            "STD:0x100"
+          ]
+        }
+      ],
+      "info": {
+        "diagnostics": [],
+        "format": "dbc",
+        "messageCount": 1,
+        "name": "DbcDatabase",
+        "signalCount": 3,
+        "sourceEncoding": "UTF-8",
+        "version": ""
+      },
+      "messages": [
+        {
+          "arbId": 256,
+          "bitLayout": [
+            {
+              "bitInByte": 0,
+              "byteIndex": 0,
+              "isLsb": true,
+              "isMsb": false,
+              "isMultiplexed": false,
+              "isMuxSwitch": true,
+              "muxRanges": [],
+              "signalBitIndex": 0,
+              "signalId": 0,
+              "switchSignalId": null
+            },
+            {
+              "bitInByte": 1,
+              "byteIndex": 0,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": false,
+              "isMuxSwitch": true,
+              "muxRanges": [],
+              "signalBitIndex": 1,
+              "signalId": 0,
+              "switchSignalId": null
+            },
+            {
+              "bitInByte": 2,
+              "byteIndex": 0,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": false,
+              "isMuxSwitch": true,
+              "muxRanges": [],
+              "signalBitIndex": 2,
+              "signalId": 0,
+              "switchSignalId": null
+            },
+            {
+              "bitInByte": 3,
+              "byteIndex": 0,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": false,
+              "isMuxSwitch": true,
+              "muxRanges": [],
+              "signalBitIndex": 3,
+              "signalId": 0,
+              "switchSignalId": null
+            },
+            {
+              "bitInByte": 4,
+              "byteIndex": 0,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": false,
+              "isMuxSwitch": true,
+              "muxRanges": [],
+              "signalBitIndex": 4,
+              "signalId": 0,
+              "switchSignalId": null
+            },
+            {
+              "bitInByte": 5,
+              "byteIndex": 0,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": false,
+              "isMuxSwitch": true,
+              "muxRanges": [],
+              "signalBitIndex": 5,
+              "signalId": 0,
+              "switchSignalId": null
+            },
+            {
+              "bitInByte": 6,
+              "byteIndex": 0,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": false,
+              "isMuxSwitch": true,
+              "muxRanges": [],
+              "signalBitIndex": 6,
+              "signalId": 0,
+              "switchSignalId": null
+            },
+            {
+              "bitInByte": 7,
+              "byteIndex": 0,
+              "isLsb": false,
+              "isMsb": true,
+              "isMultiplexed": false,
+              "isMuxSwitch": true,
+              "muxRanges": [],
+              "signalBitIndex": 7,
+              "signalId": 0,
+              "switchSignalId": null
+            },
+            {
+              "bitInByte": 0,
+              "byteIndex": 1,
+              "isLsb": true,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 0,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 1,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 1,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 2,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 2,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 3,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 3,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 4,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 4,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 5,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 5,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 6,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 6,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 7,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 7,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 0,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 8,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 1,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 9,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 2,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 10,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 3,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 11,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 4,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 12,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 5,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 13,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 6,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 14,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 7,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": true,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  0,
+                  0
+                ]
+              ],
+              "signalBitIndex": 15,
+              "signalId": 1,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 0,
+              "byteIndex": 1,
+              "isLsb": true,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 0,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 1,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 1,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 2,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 2,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 3,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 3,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 4,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 4,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 5,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 5,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 6,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 6,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 7,
+              "byteIndex": 1,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 7,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 0,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 8,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 1,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 9,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 2,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 10,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 3,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 11,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 4,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 12,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 5,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 13,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 6,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": false,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 14,
+              "signalId": 2,
+              "switchSignalId": 0
+            },
+            {
+              "bitInByte": 7,
+              "byteIndex": 2,
+              "isLsb": false,
+              "isMsb": true,
+              "isMultiplexed": true,
+              "isMuxSwitch": false,
+              "muxRanges": [
+                [
+                  1,
+                  1
+                ]
+              ],
+              "signalBitIndex": 15,
+              "signalId": 2,
+              "switchSignalId": 0
+            }
+          ],
+          "comment": null,
+          "dlc": 8,
+          "expectedCycleMs": null,
+          "isExtended": false,
+          "isMultiplexed": true,
+          "masterSwitchId": 0,
+          "messageKey": "STD:0x100",
+          "name": "Pack",
+          "protocol": "CAN",
+          "signalIds": [
+            0,
+            1,
+            2
+          ],
+          "transmitters": [
+            "BMS"
+          ]
+        }
+      ],
+      "signals": [
+        {
+          "bitLength": 8,
+          "byteOrder": "littleEndian",
+          "comment": null,
+          "enumTable": {
+            "0": "Volt",
+            "1": "Amp"
+          },
+          "factor": 1.0,
+          "initialValue": null,
+          "longName": null,
+          "max": 1.0,
+          "messageKey": "STD:0x100",
+          "min": 0.0,
+          "muxRanges": [],
+          "muxRole": "masterSwitch",
+          "name": "Page",
+          "offset": 0.0,
+          "receivers": [
+            "BMS"
+          ],
+          "signalId": 0,
+          "startBit": 0,
+          "switchSignalId": null,
+          "unit": "",
+          "valueType": "unsigned"
+        },
+        {
+          "bitLength": 16,
+          "byteOrder": "littleEndian",
+          "comment": null,
+          "enumTable": {},
+          "factor": 0.1,
+          "initialValue": null,
+          "longName": null,
+          "max": 1000.0,
+          "messageKey": "STD:0x100",
+          "min": 0.0,
+          "muxRanges": [
+            [
+              0,
+              0
+            ]
+          ],
+          "muxRole": "multiplexed",
+          "name": "Voltage",
+          "offset": 0.0,
+          "receivers": [
+            "BMS"
+          ],
+          "signalId": 1,
+          "startBit": 8,
+          "switchSignalId": 0,
+          "unit": "V",
+          "valueType": "unsigned"
+        },
+        {
+          "bitLength": 16,
+          "byteOrder": "littleEndian",
+          "comment": null,
+          "enumTable": {},
+          "factor": 0.1,
+          "initialValue": null,
+          "longName": null,
+          "max": 500.0,
+          "messageKey": "STD:0x100",
+          "min": -500.0,
+          "muxRanges": [
+            [
+              1,
+              1
+            ]
+          ],
+          "muxRole": "multiplexed",
+          "name": "Current",
+          "offset": 0.0,
+          "receivers": [
+            "BMS"
+          ],
+          "signalId": 2,
+          "startBit": 8,
+          "switchSignalId": 0,
+          "unit": "A",
+          "valueType": "signed"
+        }
+      ]
+    },
+    "type": "BRIDGE_SCHEMA_UPDATE"
+  }
+}

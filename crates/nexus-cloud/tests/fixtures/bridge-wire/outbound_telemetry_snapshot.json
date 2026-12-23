@@ -1,0 +1,127 @@
+{
+  "direction": "outbound",
+  "frame": {
+    "snapshot": {
+      "activeIdsCount": 1,
+      "buses": [
+        {
+          "busId": 0,
+          "busState": "active",
+          "channelName": "can0",
+          "connected": true,
+          "deviceId": "socketcan:can0",
+          "listenOnly": false,
+          "rxErrorCount": 0,
+          "txArmed": false,
+          "txErrorCount": 0
+        }
+      ],
+      "chronoSeqStart": 41,
+      "chronoTruncated": false,
+      "decodedSignalsCount": 3,
+      "droppedFrames": 0,
+      "estimatedBusLoadPct": 12.5,
+      "fpsRx": 100.0,
+      "fpsTx": 0.0,
+      "frames": [
+        {
+          "activeMuxSwitches": {
+            "Page": 1
+          },
+          "arbId": 256,
+          "busId": 0,
+          "changedBytesHi": 0,
+          "changedBytesLo": 6,
+          "cycleHealth": "nominal",
+          "cycleMs": 10.0,
+          "dlc": 8,
+          "frequencyHz": 100.0,
+          "hasHwTimestamp": true,
+          "isBrs": true,
+          "isExtended": false,
+          "isFd": true,
+          "isTx": false,
+          "lastTimestampUs": 240000,
+          "messageKey": "std:0x100",
+          "rawBytes": [
+            1,
+            16,
+            14,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "rxCount": 42,
+          "signals": [
+            {
+              "activeInLastFrame": true,
+              "ageMs": 5.0,
+              "outOfRange": false,
+              "physicalValue": 1.0,
+              "rawInt": 1,
+              "signalId": 0
+            },
+            {
+              "activeInLastFrame": false,
+              "ageMs": 5.0,
+              "outOfRange": false,
+              "physicalValue": 360.0,
+              "rawInt": 3600,
+              "signalId": 1
+            },
+            {
+              "activeInLastFrame": true,
+              "ageMs": 5.0,
+              "outOfRange": false,
+              "physicalValue": -12.5,
+              "rawInt": -125,
+              "signalId": 2
+            }
+          ]
+        }
+      ],
+      "recentChronological": [
+        {
+          "arbId": 256,
+          "busId": 0,
+          "dlc": 2,
+          "isBrs": true,
+          "isError": false,
+          "isExtended": false,
+          "isFd": true,
+          "isTx": false,
+          "messageKey": "std:0x100",
+          "rawBytes": [
+            1,
+            16
+          ],
+          "timestampUs": 240000
+        },
+        {
+          "arbId": 4,
+          "busId": 0,
+          "dlc": 2,
+          "isBrs": false,
+          "isError": true,
+          "isExtended": false,
+          "isFd": false,
+          "isTx": false,
+          "messageKey": "std:0x4",
+          "rawBytes": [
+            1,
+            16
+          ],
+          "timestampUs": 240000
+        }
+      ],
+      "seq": 7,
+      "timestampUs": 250000,
+      "totalFramesRx": 42,
+      "totalFramesTx": 0,
+      "txPanicLatched": false
+    },
+    "type": "TELEMETRY_SNAPSHOT"
+  }
+}

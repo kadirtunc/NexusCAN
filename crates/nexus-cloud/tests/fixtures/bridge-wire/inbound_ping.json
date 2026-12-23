@@ -1,0 +1,7 @@
+{
+  "direction": "inbound",
+  "frame": {
+    "type": "PING",
+    "timestampMs": 1700000000123
+  }
+}

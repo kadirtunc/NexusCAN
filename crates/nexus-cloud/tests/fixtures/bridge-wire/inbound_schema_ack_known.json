@@ -1,0 +1,8 @@
+{
+  "direction": "inbound",
+  "frame": {
+    "type": "SCHEMA_ACK",
+    "status": "known",
+    "dbcVersionId": "ver-1"
+  }
+}

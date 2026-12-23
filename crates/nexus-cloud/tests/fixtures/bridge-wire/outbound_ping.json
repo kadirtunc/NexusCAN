@@ -1,0 +1,8 @@
+{
+  "direction": "outbound",
+  "frame": {
+    "latencyMs": 12,
+    "timestampMs": 1700000000123,
+    "type": "PING"
+  }
+}

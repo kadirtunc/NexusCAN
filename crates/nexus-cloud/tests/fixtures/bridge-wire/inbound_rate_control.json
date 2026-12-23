@@ -1,0 +1,9 @@
+{
+  "direction": "inbound",
+  "frame": {
+    "type": "RATE_CONTROL",
+    "targetHz": 2,
+    "reason": "idle",
+    "completeChrono": false
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "direction": "inbound",
+  "frame": {
+    "type": "BRIDGE_ERROR",
+    "code": "INVALID_TELEMETRY_SNAPSHOT",
+    "message": "snapshot.seq: expected number"
+  }
+}

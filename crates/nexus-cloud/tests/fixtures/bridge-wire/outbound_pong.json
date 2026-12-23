@@ -1,0 +1,7 @@
+{
+  "direction": "outbound",
+  "frame": {
+    "timestampMs": 1700000000123,
+    "type": "PONG"
+  }
+}

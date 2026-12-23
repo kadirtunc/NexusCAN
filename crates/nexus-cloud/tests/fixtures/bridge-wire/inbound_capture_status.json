@@ -1,0 +1,15 @@
+{
+  "direction": "inbound",
+  "frame": {
+    "type": "CAPTURE_STATUS",
+    "streamId": "dev-1",
+    "state": "IDLE_STREAMING",
+    "capturing": false,
+    "activeSessionId": null,
+    "activeSessionName": null,
+    "startedAtIso": null,
+    "startedByName": null,
+    "capturedFramesCount": 0,
+    "capturedBytesEstimate": 0
+  }
+}

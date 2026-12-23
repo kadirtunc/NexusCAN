@@ -1,0 +1,13 @@
+{
+  "direction": "outbound",
+  "frame": {
+    "activeDbName": null,
+    "appVersion": "0.1.0-cli",
+    "deviceId": "auto",
+    "hostOs": "linux (x86_64)",
+    "projectId": "proj-1",
+    "schemaSha256": null,
+    "targetHz": 20,
+    "type": "BRIDGE_HELLO"
+  }
+}

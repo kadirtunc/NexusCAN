@@ -1,0 +1,16 @@
+{
+  "direction": "inbound",
+  "frame": {
+    "type": "CAPTURE_STATUS",
+    "streamId": "dev-1",
+    "state": "CAPTURING",
+    "capturing": true,
+    "activeSessionId": "sess-77",
+    "activeSessionName": "Dyno run",
+    "startedAtIso": "2026-12-24T10:00:00.000Z",
+    "startedByName": "QA",
+    "capturedFramesCount": 42,
+    "capturedBytesEstimate": 4096,
+    "suspended": true
+  }
+}

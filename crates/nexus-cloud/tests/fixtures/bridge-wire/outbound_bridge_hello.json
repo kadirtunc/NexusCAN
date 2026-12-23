@@ -1,0 +1,13 @@
+{
+  "direction": "outbound",
+  "frame": {
+    "activeDbName": "pack.dbc",
+    "appVersion": "0.1.0-cli",
+    "deviceId": "auto",
+    "hostOs": "linux (x86_64)",
+    "projectId": "proj-1",
+    "schemaSha256": "48082ef2b9fab7a8a0c90919dfc5214a9666b23e2a0d06e7c2f5f6ce302cc411",
+    "targetHz": 20,
+    "type": "BRIDGE_HELLO"
+  }
+}

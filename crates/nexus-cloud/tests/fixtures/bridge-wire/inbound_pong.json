@@ -1,0 +1,7 @@
+{
+  "direction": "inbound",
+  "frame": {
+    "type": "PONG",
+    "timestampMs": 1700000000123
+  }
+}
