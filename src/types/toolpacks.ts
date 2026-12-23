@@ -49,7 +49,7 @@ export const ENGINEERING_TOOLPACK_CATALOG: readonly EngineeringToolpackDefinitio
     shortBadge: 'CORE',
     category: 'Temel Çekirdek',
     description:
-      'CAN / CAN-FD bağlantıları, sabit satırlı Rx/Tx tablosu, kronolojik Trace, 60 FPS Osiloskop, DBC Studio ve Canlı Bulut Köprüsü.',
+      'CAN / CAN-FD bağlantıları, sabit satırlı Rx/Tx tablosu, kronolojik Trace, 60 FPS Osiloskop ve DBC Studio.',
     targetAudience: 'Tüm CAN / CAN-FD mühendislik ekipleri',
     alwaysEnabled: true,
     releaseStage: 'active',
@@ -59,9 +59,9 @@ export const ENGINEERING_TOOLPACK_CATALOG: readonly EngineeringToolpackDefinitio
       'Trace',
       'Plotter (60 FPS)',
       'DBC Studio',
-      'Cloud Köprüsü',
     ],
     cloudModules: [
+      'Cloud Köprüsü',
       'DBC Studio & Semantik Diff',
       'Canlı İzleme Odaları',
       'Kayıt Oynatıcı & CSV/ASC Export',
@@ -169,7 +169,7 @@ export const ENGINEERING_TOOLPACK_CATALOG_EN: readonly EngineeringToolpackDefini
     shortBadge: 'CORE',
     category: 'Core Engine',
     description:
-      'CAN / CAN-FD connections, fixed-row Rx/Tx table, chronological Trace, 60 FPS Oscilloscope, DBC Studio, and Live Cloud Bridge.',
+      'CAN / CAN-FD connections, fixed-row Rx/Tx table, chronological Trace, 60 FPS Oscilloscope and DBC Studio.',
     targetAudience: 'All CAN / CAN-FD engineering teams',
     alwaysEnabled: true,
     releaseStage: 'active',
@@ -179,9 +179,9 @@ export const ENGINEERING_TOOLPACK_CATALOG_EN: readonly EngineeringToolpackDefini
       'Trace',
       'Plotter (60 FPS)',
       'DBC Studio',
-      'Cloud Bridge',
     ],
     cloudModules: [
+      'Cloud Bridge',
       'DBC Studio & Semantic Diff',
       'Live Monitoring Rooms',
       'Trace Replay & CSV/ASC Export',

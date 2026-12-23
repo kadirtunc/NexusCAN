@@ -1965,7 +1965,7 @@ function buildPanelLayoutFromScopedPairs(
     layout: { col: 0, row: nextRowCursor, w: 24, h: 5 },
     binding: null,
     config: {
-      subtitle: 'LOCAL BROWSER VIRTUAL CAN BUS ONLY (CLOUD TX LOCKED)',
+      subtitle: 'LOCAL VIRTUAL CAN BUS ONLY (NO BUS TX)',
     },
   });
 

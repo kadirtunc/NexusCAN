@@ -19,6 +19,7 @@ release and the app shows this file under **Help → Changelog**.
 
 ### Changed
 - **Agent starts in ACK mode by default** (`hw_allow_tx = true`), so a sender on a bus without another acknowledging node is no longer stuck retransmitting. Remote TX stays off (`sw_allow_tx = false`). Use `hw_allow_tx = false` (or `require_hw_listen_only = true`) for passive Listen-Only.
+- **No NexusCloud references in the app.** The start guide, the Toolpacks dialog and newly generated Simulation panels no longer mention NexusCloud, which is still in development and disabled in releases.
 
 ### Fixed
 - **SocketCAN agent startup.** The agent attaches to an already-up interface and uses the kernel's existing bit timing. Agent deployment, start and stop leave the link and controller mode alone. A Listen-Only request locks software TX, with strict hardware Listen-Only available for a controller that is already silent.
