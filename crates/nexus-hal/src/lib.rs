@@ -43,6 +43,10 @@ pub use drivers::probe::{
     inspect_pe_dll_file, parse_pe_machine_type, probe_all_drivers, probe_host_environment,
     scan_usb_can_devices, KvaserDriver, PcanDriver, PeArchitecture, VectorXlDriver,
 };
+pub use drivers::remote_drv::{
+    RemoteChannel, RemoteDirectDriver, REMOTE_CLOUD_PREFIX, REMOTE_DIRECT_DRIVER_ID,
+    REMOTE_DIRECT_PREFIX,
+};
 pub use drivers::slcan_drv::{
     discover_serial_ports, encode_slcan_frame, parse_slcan_line, slcan_bitrate_command,
     slcan_init_sequence, SlcanChannel, SlcanDriver, MAX_SLCAN_ASCII_LEN,
@@ -77,7 +81,7 @@ pub use pipeline::{
 pub use registry::DriverRegistry;
 pub use traits::{
     AdapterCapabilities, AdapterDriver, BusHealthSnapshot, BusState, CanChannel, CanFilter,
-    ChannelConfig, DeviceDescriptor, ListenOnlyEnforcement,
+    ChannelConfig, DeviceDescriptor, ListenOnlyEnforcement, RemoteAgentMode,
 };
 
 #[cfg(test)]

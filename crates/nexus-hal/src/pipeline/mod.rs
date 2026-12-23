@@ -34,7 +34,9 @@ use crate::storage::{
     check_frame_count, check_ipc_size, DataRoot, MAX_DB_FILES_PER_CALL, MAX_IPC_CONTENT_BYTES,
     MAX_IPC_DB_TOTAL_BYTES, MAX_LISTED_ENTRIES, MAX_PROJECT_FILE_BYTES,
 };
-use crate::traits::{BusState, CanChannel, DeviceDescriptor, ListenOnlyEnforcement};
+use crate::traits::{
+    BusState, CanChannel, DeviceDescriptor, ListenOnlyEnforcement, RemoteAgentMode,
+};
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, STANDARD_NO_PAD as BASE64_NO_PAD};
 use base64::Engine as _;
 use crossbeam_channel::{bounded, select, Receiver, Sender, TrySendError};
@@ -85,6 +87,13 @@ enum AggregatorControl {
     FlushSnapshot(Sender<TelemetrySnapshotDto>),
 }
 
+/// Cold-path request to the bus-io thread: [`CanChannel::set_tx_armed`]`(armed)`, with an
+/// optional reply (arm waits for it; disarm is fire-and-forget).
+type ArmCtl = (bool, Option<Sender<Result<(), AdapterError>>>);
+
+/// Upper bound for the arm handshake round trip (remote agents answer within 2 s).
+const ARM_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(2_500);
+
 pub(crate) struct TxDispatchRequest {
     pub(crate) frame: RawCanFrame,
     pub(crate) ack: Option<Sender<Result<(), AdapterError>>>,
@@ -133,6 +142,46 @@ pub(crate) struct ConnectedBusHandle {
     /// Unix epoch ms of the user-visible connect; carried over when a mode change reopens the
     /// channel so the HMI "connected for" counter does not restart.
     connected_at_ms: u64,
+    /// [`CanChannel::set_tx_armed`] requests to the io thread (the channel owner).
+    arm_ctl: Sender<ArmCtl>,
+    /// [`CanChannel::remote_agent_mode`] packed by [`pack_agent_mode`], refreshed on the io
+    /// thread's health tick.
+    agent_mode: Arc<AtomicU8>,
+}
+
+/// `0` = not a remote agent; else bit 0 set, bit 1 = `hw_allow_tx`, bit 2 = `sw_allow_tx`.
+fn pack_agent_mode(m: Option<RemoteAgentMode>) -> u8 {
+    m.map_or(0, |m| {
+        1 | u8::from(m.hw_allow_tx) << 1 | u8::from(m.sw_allow_tx) << 2
+    })
+}
+
+fn unpack_agent_mode(v: u8) -> Option<RemoteAgentMode> {
+    (v & 1 != 0).then_some(RemoteAgentMode {
+        hw_allow_tx: v & 2 != 0,
+        sw_allow_tx: v & 4 != 0,
+    })
+}
+
+/// Asks the channel (via its bus-io thread) to arm adapter-side TX and waits for the verdict
+/// (remote agents: ≤ 2 s). Call WITHOUT the buses lock. On timeout a disarm is queued in case
+/// the late reply was Ok.
+fn channel_arm_handshake(arm_ctl: &Sender<ArmCtl>) -> Result<(), HalError> {
+    let (tx, rx) = bounded(1);
+    arm_ctl
+        .try_send((true, Some(tx)))
+        .map_err(|_| HalError::SafetyLock("bus I/O thread is not running".into()))?;
+    match rx.recv_timeout(ARM_HANDSHAKE_TIMEOUT) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(AdapterError::SafetyLock(m))) => Err(HalError::SafetyLock(m)),
+        Ok(Err(e)) => Err(HalError::SafetyLock(e.to_string())),
+        Err(_) => {
+            let _ = arm_ctl.try_send((false, None));
+            Err(HalError::SafetyLock(
+                "adapter did not confirm TX arming in time".into(),
+            ))
+        }
+    }
 }
 
 /// What [`PipelineEngine::quiesce_bus_after_disarm`] waits on (cloned under the buses lock).
@@ -151,6 +200,11 @@ impl ConnectedBusHandle {
         }
     }
 
+    /// Tells the channel TX is disarmed (best effort, never blocks).
+    fn notify_channel_disarm(&self) {
+        let _ = self.arm_ctl.try_send((false, None));
+    }
+
     #[inline]
     pub(crate) fn is_connected(&self) -> bool {
         BusState::from_u8(self.bus_state.load(Ordering::Acquire)) != BusState::Disconnected
@@ -158,6 +212,7 @@ impl ConnectedBusHandle {
 
     fn to_health_dto(&self) -> BusHealthDto {
         let state = BusState::from_u8(self.bus_state.load(Ordering::Acquire));
+        let agent = unpack_agent_mode(self.agent_mode.load(Ordering::Acquire));
         BusHealthDto {
             bus_id: self.bus_id,
             device_id: self.descriptor.device_id.clone(),
@@ -170,6 +225,8 @@ impl ConnectedBusHandle {
             rx_error_count: self.rx_errors.load(Ordering::Relaxed),
             listen_only_enforcement: self.listen_only_enforcement.map(|e| e.as_str().to_string()),
             connected_at_ms: Some(self.connected_at_ms),
+            agent_hw_allow_tx: agent.map(|m| m.hw_allow_tx),
+            agent_sw_allow_tx: agent.map(|m| m.sw_allow_tx),
         }
     }
 
@@ -667,8 +724,11 @@ impl PipelineEngine {
         let bus_state = Arc::new(AtomicU8::new(initial_health.state.to_u8()));
         let tx_errors = Arc::new(AtomicU32::new(initial_health.tx_error_count));
         let rx_errors = Arc::new(AtomicU32::new(initial_health.rx_error_count));
+        let agent_mode = Arc::new(AtomicU8::new(pack_agent_mode(channel.remote_agent_mode())));
+        let io_agent_mode = Arc::clone(&agent_mode);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (tx_sender, tx_receiver) = bounded::<TxDispatchRequest>(4_096);
+        let (arm_ctl, arm_ctl_rx) = bounded::<ArmCtl>(16);
 
         let io_stop = Arc::clone(&stop_flag);
         let io_engine_stop = Arc::clone(&self.engine_stop);
@@ -705,7 +765,9 @@ impl PipelineEngine {
                     io_state,
                     io_tx_err,
                     io_rx_err,
+                    io_agent_mode,
                     diag_ctl_rx,
+                    arm_ctl_rx,
                     io_debug,
                     io_reason,
                 );
@@ -732,6 +794,8 @@ impl PipelineEngine {
             connected_at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            arm_ctl,
+            agent_mode,
         })
     }
 
@@ -999,10 +1063,12 @@ impl PipelineEngine {
                 if self.tx_panic_latched.load(Ordering::SeqCst) {
                     return Err(panic_latched_error());
                 }
-                bus.tx_armed.store(true, Ordering::SeqCst);
+                drop(guard);
+                self.arm_after_channel_handshake(bus_id, None)
             } else {
                 // SeqCst store, then the write barrier (see `cmd_panic_stop_tx`).
                 bus.tx_armed.store(false, Ordering::SeqCst);
+                bus.notify_channel_disarm();
                 bus.diag.close_all();
                 let barrier = bus.disarm_barrier();
                 drop(guard);
@@ -1012,10 +1078,8 @@ impl PipelineEngine {
                 let bus2 = guard2
                     .get(&bus_id)
                     .ok_or(HalError::BusNotConnected(bus_id))?;
-                return Ok(bus2.to_health_dto());
+                Ok(bus2.to_health_dto())
             }
-
-            Ok(bus.to_health_dto())
         })();
 
         match &res {
@@ -1090,6 +1154,45 @@ impl PipelineEngine {
         arm_tx: bool,
     ) -> Result<BusHealthDto, HalError> {
         self.set_bus_mode(bus_id, listen_only, arm_tx, None)
+    }
+
+    /// Arm Active Bus, second half (caller validated Listen-Only / Panic latch and dropped the
+    /// buses lock): channel handshake (remote agent may refuse, ≤ 2 s) outside the lock, then
+    /// re-validate on the SAME handle under the lock before the gate opens. Panic Stop bumps the
+    /// epoch before it takes the buses lock, so either we see the bump or it sees `tx_armed`.
+    fn arm_after_channel_handshake(
+        &self,
+        bus_id: BusId,
+        approval: Option<&BusArmTarget>,
+    ) -> Result<BusHealthDto, HalError> {
+        let epoch = self.tx_epoch.load(Ordering::SeqCst);
+        let (armed_flag, arm_ctl) = {
+            let guard = self.buses.lock();
+            let bus = guard
+                .get(&bus_id)
+                .ok_or(HalError::BusNotConnected(bus_id))?;
+            (Arc::clone(&bus.tx_armed), bus.arm_ctl.clone())
+        };
+        channel_arm_handshake(&arm_ctl)?;
+        let guard = self.buses.lock();
+        let bus = guard
+            .get(&bus_id)
+            .filter(|b| Arc::ptr_eq(&b.tx_armed, &armed_flag))
+            .ok_or(HalError::BusNotConnected(bus_id))?;
+        let check = approval.map_or(Ok(()), |t| self.validate_bus_arm_target(bus, t));
+        if let Err(e) = check {
+            bus.notify_channel_disarm();
+            return Err(e);
+        }
+        if bus.listen_only
+            || self.tx_panic_latched.load(Ordering::SeqCst)
+            || self.tx_epoch.load(Ordering::SeqCst) != epoch
+        {
+            bus.notify_channel_disarm();
+            return Err(panic_latched_error());
+        }
+        bus.tx_armed.store(true, Ordering::SeqCst);
+        Ok(bus.to_health_dto())
     }
 
     pub fn capture_bus_arm_target(
@@ -1170,10 +1273,12 @@ impl PipelineEngine {
                     return Err(panic_latched_error());
                 }
                 if bus.listen_only == listen_only {
-                    bus.tx_armed.store(target_armed, Ordering::SeqCst);
                     if target_armed {
-                        return Ok(bus.to_health_dto());
+                        drop(guard);
+                        return self.arm_after_channel_handshake(bus_id, approval.as_ref());
                     }
+                    bus.tx_armed.store(false, Ordering::SeqCst);
+                    bus.notify_channel_disarm();
                     bus.diag.close_all();
                     let barrier = bus.disarm_barrier();
                     drop(guard);
@@ -1226,14 +1331,20 @@ impl PipelineEngine {
             // armed in that case (the bus is reconnected disarmed instead).
             let target_armed = target_armed && !self.tx_panic_latched.load(Ordering::SeqCst);
 
+            // Spawned disarmed: the channel must accept arming first (remote agents may refuse).
             let mut new_handle = self.spawn_connected_bus_handle(
                 bus_id,
                 descriptor,
                 updated_config,
                 channel,
-                target_armed,
+                false,
             )?;
             new_handle.connected_at_ms = old_handle.connected_at_ms;
+            let arm_res = if target_armed {
+                channel_arm_handshake(&new_handle.arm_ctl)
+            } else {
+                Ok(())
+            };
             // The new bus is not in `buses` yet, so a Panic Stop / reset racing the reopen could
             // not disarm it. Re-check under the buses lock (Panic bumps the epoch BEFORE it takes
             // that lock): either we see the bump here, or Panic sees the inserted bus. Nobody can
@@ -1248,12 +1359,15 @@ impl PipelineEngine {
                     "Bus changed or Panic Stop interrupted arming".into(),
                 ));
             }
-            if stopped {
-                new_handle.tx_armed.store(false, Ordering::SeqCst);
+            if target_armed && arm_res.is_ok() && !stopped {
+                new_handle.tx_armed.store(true, Ordering::SeqCst);
+            } else if target_armed {
+                new_handle.notify_channel_disarm();
             }
             let dto = new_handle.to_health_dto();
             guard.insert(bus_id, new_handle);
-            Ok(dto)
+            // An arm refusal keeps the bus connected in the new mode, disarmed.
+            arm_res.map(|()| dto)
         })();
 
         match &res {
@@ -3393,7 +3507,9 @@ fn run_bus_io_loop(
     bus_state: Arc<AtomicU8>,
     tx_errors: Arc<AtomicU32>,
     rx_errors: Arc<AtomicU32>,
+    agent_mode: Arc<AtomicU8>,
     diag_ctl_rx: Receiver<TapCtl>,
+    arm_ctl_rx: Receiver<ArmCtl>,
     debug_hub: Arc<DebugEventHub>,
     disconnect_reason: Arc<Mutex<Option<String>>>,
 ) {
@@ -3443,6 +3559,24 @@ fn run_bus_io_loop(
         if panic_watch.poll(&gate.panic_latched, &gate.tx_epoch) {
             if let Err(e) = channel.abort_pending_tx() {
                 report_abort_pending_tx_error(&debug_hub, bus_id, &e);
+            }
+            if let Err(e) = channel.set_tx_armed(false) {
+                report_abort_pending_tx_error(&debug_hub, bus_id, &e);
+            }
+        }
+
+        // 0c. Cold path: Arm / disarm the adapter side (remote agents).
+        while let Ok((armed, reply)) = arm_ctl_rx.try_recv() {
+            let res = channel.set_tx_armed(armed);
+            match reply {
+                Some(reply) => {
+                    let _ = reply.send(res);
+                }
+                None => {
+                    if let Err(e) = res {
+                        report_abort_pending_tx_error(&debug_hub, bus_id, &e);
+                    }
+                }
             }
         }
 
@@ -3567,6 +3701,10 @@ fn run_bus_io_loop(
             bus_state.store(h.state.to_u8(), Ordering::Release);
             tx_errors.store(h.tx_error_count, Ordering::Relaxed);
             rx_errors.store(h.rx_error_count, Ordering::Relaxed);
+            agent_mode.store(
+                pack_agent_mode(channel.remote_agent_mode()),
+                Ordering::Release,
+            );
             // Frames the driver had to drop before they reached us count as pipeline drops.
             let drv_dropped = channel.driver_dropped_frames();
             if drv_dropped > driver_dropped_seen {
@@ -3602,6 +3740,8 @@ fn run_bus_io_loop(
         *disconnect_reason.lock() = Some(reason);
     }
     tx_armed.store(false, Ordering::SeqCst);
+    // Disconnect / reset / mode change: the adapter side is disarmed before the channel goes.
+    let _ = channel.set_tx_armed(false);
     // Close all diag taps and reject their queued sends with `Closed` before the channel goes.
     taps.shutdown(&tx_rx, &diag_ctl_rx);
     let _ = channel.close();
@@ -5440,7 +5580,9 @@ mod echo_suppress_pipeline_tests {
                     Arc::new(AtomicU8::new(0)),
                     Arc::new(AtomicU32::new(0)),
                     Arc::new(AtomicU32::new(0)),
+                    Arc::new(AtomicU8::new(0)),
                     diag_ctl_rx,
+                    bounded(1).1,
                     Arc::new(DebugEventHub::new_in_memory()),
                     Arc::new(Mutex::new(None)),
                 );
@@ -5581,5 +5723,122 @@ mod echo_suppress_pipeline_tests {
         let got = h.trace_tx(Duration::from_millis(150));
         let ids: Vec<u32> = got.iter().map(|f| f.arb_id).collect();
         assert_eq!(ids, vec![0x5A1]);
+    }
+}
+
+#[cfg(test)]
+mod channel_arm_tests {
+    use super::*;
+    use crate::drivers::mock_drv::MOCK0_DEVICE_ID;
+    use crate::traits::{AdapterCapabilities, BusHealthSnapshot, CanFilter};
+
+    /// mock0 wrapper recording `set_tx_armed` calls; arm is refused while `refuse` is set.
+    struct ArmChannel {
+        inner: Box<dyn CanChannel>,
+        refuse: Arc<AtomicBool>,
+        calls: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl CanChannel for ArmChannel {
+        fn descriptor(&self) -> &DeviceDescriptor {
+            self.inner.descriptor()
+        }
+        fn capabilities(&self) -> &AdapterCapabilities {
+            self.inner.capabilities()
+        }
+        fn close(&mut self) -> Result<(), AdapterError> {
+            self.inner.close()
+        }
+        fn recv_batch(&mut self, b: &mut [RawCanFrame], t: u32) -> Result<usize, AdapterError> {
+            self.inner.recv_batch(b, t)
+        }
+        fn send_frame(&mut self, frame: &RawCanFrame) -> Result<(), AdapterError> {
+            self.inner.send_frame(frame)
+        }
+        fn set_filters(&mut self, filters: &[CanFilter]) -> Result<(), AdapterError> {
+            self.inner.set_filters(filters)
+        }
+        fn health(&self) -> BusHealthSnapshot {
+            self.inner.health()
+        }
+        fn set_tx_armed(&mut self, armed: bool) -> Result<(), AdapterError> {
+            self.calls.lock().push(armed);
+            if armed && self.refuse.load(Ordering::SeqCst) {
+                return Err(AdapterError::SafetyLock("remote TX is disabled".into()));
+            }
+            Ok(())
+        }
+    }
+
+    fn engine_with_arm_channel() -> (PipelineEngine, Arc<AtomicBool>, Arc<Mutex<Vec<bool>>>) {
+        let engine = PipelineEngine::new();
+        let cfg = ChannelConfigDto {
+            bus_id: 0,
+            listen_only: false,
+            ..ChannelConfigDto::default()
+        };
+        let (descriptor, inner) = engine
+            .registry
+            .open_by_device_id(MOCK0_DEVICE_ID, &cfg)
+            .expect("open mock0");
+        let refuse = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let chan = ArmChannel {
+            inner,
+            refuse: Arc::clone(&refuse),
+            calls: Arc::clone(&calls),
+        };
+        let handle = engine
+            .spawn_connected_bus_handle(0, descriptor, cfg, Box::new(chan), false)
+            .expect("spawn bus");
+        engine.buses.lock().insert(0, handle);
+        (engine, refuse, calls)
+    }
+
+    fn wait_last_false(calls: &Mutex<Vec<bool>>, n: usize) {
+        let end = Instant::now() + Duration::from_secs(2);
+        while calls.lock().len() < n && Instant::now() < end {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(calls.lock().len(), n, "{:?}", calls.lock());
+        assert_eq!(calls.lock().last(), Some(&false));
+    }
+
+    #[test]
+    fn channel_refusal_fails_every_arm_path_and_keeps_bus_disarmed() {
+        let (engine, refuse, calls) = engine_with_arm_channel();
+        let refused = |r: Result<BusHealthDto, HalError>| matches!(r, Err(HalError::SafetyLock(m)) if m == "remote TX is disabled");
+        assert!(refused(engine.cmd_arm_active_bus(0, true)));
+        assert!(refused(engine.cmd_set_bus_mode(0, false, true)));
+        let (target, _) = engine
+            .capture_bus_arm_target(0, Duration::from_secs(5))
+            .unwrap();
+        assert!(refused(engine.arm_confirmed_bus(target)));
+        assert!(!engine.buses.lock()[&0].tx_armed.load(Ordering::SeqCst));
+        assert_eq!(*calls.lock(), vec![true, true, true]);
+
+        // Accepted → armed; disarm and Panic Stop both reach the channel.
+        refuse.store(false, Ordering::SeqCst);
+        assert!(engine.cmd_arm_active_bus(0, true).unwrap().tx_armed);
+        assert!(!engine.cmd_arm_active_bus(0, false).unwrap().tx_armed);
+        wait_last_false(&calls, 5);
+        assert!(engine.cmd_arm_active_bus(0, true).unwrap().tx_armed);
+        engine.cmd_panic_stop_tx();
+        wait_last_false(&calls, 7);
+        assert!(matches!(
+            engine.cmd_arm_active_bus(0, true),
+            Err(HalError::SafetyLock(_))
+        ));
+        engine.cmd_clear_panic_latch();
+        engine.cmd_disconnect_bus(0).ok();
+    }
+
+    #[test]
+    fn reset_session_disarms_channel_before_close() {
+        let (engine, refuse, calls) = engine_with_arm_channel();
+        refuse.store(false, Ordering::SeqCst);
+        assert!(engine.cmd_arm_active_bus(0, true).unwrap().tx_armed);
+        engine.cmd_reset_session();
+        assert_eq!(calls.lock().last(), Some(&false));
     }
 }

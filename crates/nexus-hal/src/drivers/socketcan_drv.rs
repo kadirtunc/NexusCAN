@@ -10,11 +10,13 @@ use crate::traits::{
     ChannelConfig, DeviceDescriptor, ListenOnlyEnforcement,
 };
 use nexus_core::{
-    resolve_frame_timestamp_us, BusId, CanIdKey, RawCanFrame, EXT_CAN_ID_MASK, FLAG_BRS,
-    FLAG_ERROR, FLAG_ESI, FLAG_EXTENDED, FLAG_FD, FLAG_RTR, STD_CAN_ID_MASK,
+    now_monotonic_us, BusId, CanIdKey, RawCanFrame, EXT_CAN_ID_MASK, FLAG_BRS, FLAG_ERROR,
+    FLAG_ESI, FLAG_EXTENDED, FLAG_FD, FLAG_RTR, STD_CAN_ID_MASK,
 };
+use nix::libc;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-use socketcan::nl::CanCtrlModes;
+use nix::sys::socket::{setsockopt, sockopt};
+use socketcan::nl::{CanCtrlModes, InterfaceDetails, Mtu};
 use socketcan::{
     CanAnyFrame, CanCtrlMode, CanDataFrame, CanFdFrame, CanFdSocket, CanFilter as ScFilter,
     CanInterface, CanRemoteFrame, CanSocket, EmbeddedFrame, ExtendedId, Frame as ScFrameTrait, Id,
@@ -22,10 +24,15 @@ use socketcan::{
 };
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SYS_CLASS_NET: &str = "/sys/class/net";
+
+/// `sizeof(struct can_frame)` / `sizeof(struct canfd_frame)`: bytes one `recvmsg` returns.
+const CAN_MTU: usize = std::mem::size_of::<libc::can_frame>();
+const CANFD_MTU: usize = std::mem::size_of::<libc::canfd_frame>();
 
 /// Linux `CAN_EFF_FLAG` (bit 31 of `can_id`): frame uses a 29-bit extended identifier.
 const LINUX_CAN_EFF_FLAG: u32 = 0x8000_0000;
@@ -260,11 +267,81 @@ fn fail_closed_gate(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SocketCanDriver;
 
+/// Read-only settings of an active SocketCAN interface.
+pub struct SocketCanLink {
+    pub listen_only: Option<bool>,
+    pub bitrate: Option<u32>,
+    pub data_bitrate: Option<u32>,
+    pub enable_fd: bool,
+}
+
 impl SocketCanDriver {
     /// Creates a new [`SocketCanDriver`].
     pub const fn new() -> Self {
         Self
     }
+
+    /// Reads the running controller settings without changing the link.
+    pub fn existing_link(iface: &str) -> Result<SocketCanLink, AdapterError> {
+        let details = Self::existing_link_details(iface)?;
+        Ok(SocketCanLink {
+            listen_only: details
+                .can
+                .ctrl_mode
+                .map(|mode| mode.has_mode(CanCtrlMode::ListenOnly)),
+            bitrate: details
+                .can
+                .bit_timing
+                .map(|timing| timing.bitrate)
+                .filter(|&rate| rate != 0),
+            data_bitrate: details
+                .can
+                .data_bit_timing
+                .map(|timing| timing.bitrate)
+                .filter(|&rate| rate != 0),
+            enable_fd: details.mtu == Some(Mtu::Fd),
+        })
+    }
+
+    fn existing_link_details(iface: &str) -> Result<InterfaceDetails, AdapterError> {
+        let link = CanInterface::open(iface)
+            .map_err(|e| AdapterError::Driver(format!("SocketCAN '{iface}': {e}")))?;
+        let details = link
+            .details()
+            .map_err(|e| AdapterError::Driver(format!("SocketCAN '{iface}': {e}")))?;
+        if !details.is_up {
+            return Err(AdapterError::Driver(format!(
+                "SocketCAN interface '{iface}' is down. Start the preconfigured interface before starting the agent."
+            )));
+        }
+        Ok(details)
+    }
+}
+
+fn attached_listen_only(
+    iface: &str,
+    details: &InterfaceDetails,
+    required: bool,
+) -> Result<HwListenOnlyOutcome, AdapterError> {
+    let enforcement = if details
+        .can
+        .ctrl_mode
+        .is_some_and(|mode| mode.has_mode(CanCtrlMode::ListenOnly))
+    {
+        ListenOnlyEnforcement::Hardware
+    } else if is_virtual_iface(iface) {
+        ListenOnlyEnforcement::Virtual
+    } else if required {
+        return Err(AdapterError::hw_listen_only_unavailable(&format!(
+            "SocketCAN interface '{iface}' must already be in hardware Listen-Only mode."
+        )));
+    } else {
+        ListenOnlyEnforcement::SoftwareOnly
+    };
+    Ok(HwListenOnlyOutcome {
+        enforcement,
+        restore_on_close: false,
+    })
 }
 
 impl AdapterDriver for SocketCanDriver {
@@ -321,7 +398,7 @@ impl AdapterDriver for SocketCanDriver {
                 capabilities: AdapterCapabilitiesDto {
                     supports_fd,
                     supports_listen_only: true,
-                    supports_hw_timestamps: true,
+                    supports_hw_timestamps: false,
                     max_bitrate: if supports_fd { 8_000_000 } else { 1_000_000 },
                     is_virtual,
                 },
@@ -338,29 +415,44 @@ impl AdapterDriver for SocketCanDriver {
         config: &ChannelConfig,
     ) -> Result<Box<dyn CanChannel>, AdapterError> {
         let iface = &device.channel_name;
-        let want_fd = device.capabilities.supports_fd && config.enable_fd;
-
-        // D-005: real controller silent mode BEFORE our socket exists (link may bounce).
-        // WP-5 fail-closed: with `require_hardware_listen_only`, refuse here, before any socket
-        // is opened, if only the software TX lock is possible.
-        let hw_listen_only = if config.listen_only {
-            let outcome = try_enable_hw_listen_only(iface);
-            fail_closed_gate(iface, outcome, config.require_hardware_listen_only)?;
-            Some(outcome)
+        let (want_fd, listen_only, hw_listen_only) = if config.socketcan_attach_only {
+            let details = Self::existing_link_details(iface)?;
+            let outcome =
+                attached_listen_only(iface, &details, config.requires_hardware_listen_only())?;
+            (
+                details.mtu == Some(Mtu::Fd) && config.enable_fd,
+                config.listen_only || outcome.enforcement == ListenOnlyEnforcement::Hardware,
+                Some(outcome),
+            )
         } else {
-            None
+            let outcome = if config.listen_only {
+                let outcome = try_enable_hw_listen_only(iface);
+                fail_closed_gate(iface, outcome, config.require_hardware_listen_only)?;
+                Some(outcome)
+            } else {
+                None
+            };
+            (
+                device.capabilities.supports_fd && config.enable_fd,
+                config.listen_only,
+                outcome,
+            )
         };
 
         let inner = if want_fd {
             match CanFdSocket::open(iface) {
                 Ok(sock) => {
                     sock.set_nonblocking(true)?;
+                    // Kernel RX timestamp; on failure frames fall back to read time.
+                    let _ = setsockopt(&sock, sockopt::ReceiveTimestampns, &true);
                     let _ = sock.set_error_filter_accept_all();
                     SocketHandle::Fd(sock)
                 }
                 Err(_) => {
                     let sock = CanSocket::open(iface)?;
                     sock.set_nonblocking(true)?;
+                    // Kernel RX timestamp; on failure frames fall back to read time.
+                    let _ = setsockopt(&sock, sockopt::ReceiveTimestampns, &true);
                     let _ = sock.set_error_filter_accept_all();
                     SocketHandle::Classical(sock)
                 }
@@ -368,6 +460,8 @@ impl AdapterDriver for SocketCanDriver {
         } else {
             let sock = CanSocket::open(iface)?;
             sock.set_nonblocking(true)?;
+            // Kernel RX timestamp; on failure frames fall back to read time.
+            let _ = setsockopt(&sock, sockopt::ReceiveTimestampns, &true);
             let _ = sock.set_error_filter_accept_all();
             SocketHandle::Classical(sock)
         };
@@ -375,7 +469,7 @@ impl AdapterDriver for SocketCanDriver {
         Ok(Box::new(SocketCanChannel {
             descriptor: device.clone(),
             bus_id: config.bus_id,
-            listen_only: config.listen_only,
+            listen_only,
             listen_only_enforcement: hw_listen_only
                 .map_or(ListenOnlyEnforcement::SoftwareOnly, |o| o.enforcement),
             restore_hw_listen_only: hw_listen_only.is_some_and(|o| o.restore_on_close),
@@ -384,6 +478,8 @@ impl AdapterDriver for SocketCanDriver {
             rx_error_count: 0,
             tx_error_count: 0,
             socket: Some(inner),
+            ts_seen: false,
+            frames_without_ts: 0,
         }))
     }
 }
@@ -415,6 +511,10 @@ pub struct SocketCanChannel {
     rx_error_count: u32,
     tx_error_count: u32,
     socket: Option<SocketHandle>,
+    /// A kernel RX timestamp cmsg has been seen on this socket.
+    ts_seen: bool,
+    /// Frames stamped with read time because no timestamp cmsg arrived.
+    frames_without_ts: u32,
 }
 
 impl Drop for SocketCanChannel {
@@ -457,16 +557,41 @@ impl SocketCanChannel {
 
     fn read_one_nonblocking(&mut self) -> Result<Option<RawCanFrame>, AdapterError> {
         let sock = self.socket.as_ref().ok_or(AdapterError::ChannelClosed)?;
-        let (timestamp_us, _) = resolve_frame_timestamp_us(None);
+        let fd = sock.as_borrowed_fd().as_raw_fd();
+        let mut buf = [0u8; CANFD_MTU];
 
-        let read_res = match sock {
-            SocketHandle::Classical(s) => s
-                .read_frame()
-                .map(|f| convert_classical_frame(f, self.bus_id, timestamp_us)),
-            SocketHandle::Fd(s) => s
-                .read_frame()
-                .map(|f| convert_any_frame(f, self.bus_id, timestamp_us)),
-        };
+        let read_res = recv_frame_with_ts(fd, &mut buf).map(|(n, kernel_rt_us)| {
+            let timestamp_us = match kernel_rt_us {
+                Some(rt) => {
+                    self.ts_seen = true;
+                    realtime_to_monotonic_us(
+                        rt,
+                        duration_us(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()),
+                        now_monotonic_us(),
+                    )
+                }
+                None => {
+                    self.frames_without_ts = self.frames_without_ts.saturating_add(1);
+                    if !self.ts_seen && self.frames_without_ts == TS_MISSING_WARN_AFTER {
+                        eprintln!(
+                            "WARNING: nexus-hal: SocketCAN {}: no kernel RX timestamp after {} frames; using read time (cycle times will be wrong under load)",
+                            self.descriptor.channel_name, TS_MISSING_WARN_AFTER
+                        );
+                    }
+                    now_monotonic_us()
+                }
+            };
+            (n, timestamp_us)
+        });
+
+        let read_res = read_res.and_then(|(n, ts)| {
+            decode_frame_bytes(&buf[..n], self.bus_id, ts).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected CAN frame size {n}"),
+                )
+            })
+        });
 
         match read_res {
             Ok(raw) => {
@@ -480,6 +605,134 @@ impl SocketCanChannel {
             Err(err) if is_fatal_socketcan_disconnect(&err) => Err(self.mark_disconnected()),
             Err(err) => Err(AdapterError::Io(err)),
         }
+    }
+}
+
+/// `SO_TIMESTAMPNS_OLD` / `SO_TIMESTAMPNS_NEW` cmsg types (asm-generic: arm, x86, aarch64,
+/// riscv). mips/sparc/parisc use different values and are not supported targets.
+const SO_TIMESTAMPNS_OLD: libc::c_int = 35;
+const SO_TIMESTAMPNS_NEW: libc::c_int = 64;
+/// Frames read without any kernel timestamp before the one-time degradation warning.
+const TS_MISSING_WARN_AFTER: u32 = 64;
+
+/// Aligned fixed ancillary buffer: room for one 16-byte timestamp cmsg on every target, plus slack.
+#[repr(C, align(8))]
+struct CmsgBuf([u8; 64]);
+
+/// `recvmsg` one frame into `buf` (stack only, no allocation). Returns bytes read and the kernel
+/// `CLOCK_REALTIME` RX timestamp in µs, if a timestamp cmsg arrived.
+#[allow(unsafe_code)]
+fn recv_frame_with_ts(
+    fd: std::os::fd::RawFd,
+    buf: &mut [u8; CANFD_MTU],
+) -> io::Result<(usize, Option<u64>)> {
+    let mut cmsg = CmsgBuf([0; 64]);
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // SAFETY: msghdr is plain C data (zero is valid); iov/cmsg point to live stack buffers of the
+    // stated lengths for the duration of the call; fd is borrowed from the open socket.
+    let (n, mhdr) = unsafe {
+        let mut mhdr: libc::msghdr = std::mem::zeroed();
+        mhdr.msg_iov = &mut iov;
+        mhdr.msg_iovlen = 1;
+        mhdr.msg_control = cmsg.0.as_mut_ptr().cast();
+        mhdr.msg_controllen = cmsg.0.len() as _;
+        (libc::recvmsg(fd, &mut mhdr, libc::MSG_DONTWAIT), mhdr)
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if mhdr.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Ok((n as usize, None));
+    }
+    // SAFETY: mhdr was filled by the kernel and its control area still points into `cmsg`.
+    Ok((n as usize, unsafe { parse_rx_timestamp_us(&mhdr) }))
+}
+
+/// Walks the cmsgs of `mhdr` and returns the first `SO_TIMESTAMPNS_{OLD,NEW}` timestamp in µs.
+/// The payload layout is chosen by its size: OLD = native `{long, long}`, NEW = `{i64, i64}`.
+///
+/// # Safety
+/// `mhdr.msg_control` must point to `mhdr.msg_controllen` readable bytes of valid cmsgs.
+#[allow(unsafe_code, clippy::unnecessary_cast, clippy::useless_conversion)] // cmsg_len / c_long widths differ per target
+unsafe fn parse_rx_timestamp_us(mhdr: &libc::msghdr) -> Option<u64> {
+    const LONG: usize = std::mem::size_of::<libc::c_long>();
+    // SAFETY: caller guarantees the control buffer; CMSG_* macros bounds-check against it.
+    unsafe {
+        let hdr_len = libc::CMSG_LEN(0) as usize;
+        let mut c = libc::CMSG_FIRSTHDR(mhdr);
+        while !c.is_null() {
+            let h = std::ptr::read_unaligned(c);
+            let payload_len = (h.cmsg_len as usize).saturating_sub(hdr_len);
+            let data = libc::CMSG_DATA(c);
+            if h.cmsg_level == libc::SOL_SOCKET {
+                let ts = match (h.cmsg_type, payload_len) {
+                    (SO_TIMESTAMPNS_NEW, 16) => Some((
+                        std::ptr::read_unaligned(data.cast::<i64>()),
+                        std::ptr::read_unaligned(data.add(8).cast::<i64>()),
+                    )),
+                    (SO_TIMESTAMPNS_OLD, l) if l == 2 * LONG => Some((
+                        i64::from(std::ptr::read_unaligned(data.cast::<libc::c_long>())),
+                        i64::from(std::ptr::read_unaligned(
+                            data.add(LONG).cast::<libc::c_long>(),
+                        )),
+                    )),
+                    _ => None,
+                };
+                if let Some((sec, nsec)) = ts {
+                    let (sec, nsec) = (u64::try_from(sec).ok()?, u64::try_from(nsec).ok()?);
+                    return Some(sec.saturating_mul(1_000_000).saturating_add(nsec / 1_000));
+                }
+            }
+            c = libc::CMSG_NXTHDR(mhdr, c);
+        }
+    }
+    None
+}
+
+#[inline]
+fn duration_us(d: Duration) -> u64 {
+    d.as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+/// Maps a kernel `CLOCK_REALTIME` RX timestamp into the `now_monotonic_us()` domain by its age.
+/// Saturating: a future kernel timestamp (clock step) maps to `mono_now`, never below zero.
+#[inline]
+fn realtime_to_monotonic_us(kernel_rt_us: u64, rt_now_us: u64, mono_now_us: u64) -> u64 {
+    mono_now_us.saturating_sub(rt_now_us.saturating_sub(kernel_rt_us))
+}
+
+/// Decodes the raw `can_frame` (16 B) / `canfd_frame` (72 B) bytes read by `recvmsg`.
+/// Returns `None` for any other size.
+#[inline]
+fn decode_frame_bytes(bytes: &[u8], bus_id: BusId, timestamp_us: u64) -> Option<RawCanFrame> {
+    if bytes.len() != CAN_MTU && bytes.len() != CANFD_MTU {
+        return None;
+    }
+    let can_id = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if bytes.len() == CAN_MTU {
+        let mut f = socketcan::frame::can_frame_default();
+        f.can_id = can_id;
+        f.can_dlc = bytes[4].min(8);
+        f.data.copy_from_slice(&bytes[8..CAN_MTU]);
+        Some(convert_classical_frame(
+            socketcan::CanFrame::from(f),
+            bus_id,
+            timestamp_us,
+        ))
+    } else {
+        let mut f = socketcan::frame::canfd_frame_default();
+        f.can_id = can_id;
+        f.len = bytes[4].min(64);
+        f.flags = bytes[5];
+        f.data.copy_from_slice(&bytes[8..CANFD_MTU]);
+        Some(convert_any_frame(
+            CanAnyFrame::from(f),
+            bus_id,
+            timestamp_us,
+        ))
     }
 }
 
@@ -501,6 +754,13 @@ impl CanChannel for SocketCanChannel {
 
     fn listen_only_enforcement(&self) -> ListenOnlyEnforcement {
         self.listen_only_enforcement
+    }
+
+    fn set_tx_armed(&mut self, armed: bool) -> Result<(), AdapterError> {
+        if armed && self.listen_only {
+            return Err(AdapterError::ListenOnlyMode);
+        }
+        Ok(())
     }
 
     fn recv_batch(
@@ -920,6 +1180,24 @@ mod tests {
     }
 
     #[test]
+    fn attach_only_respects_current_controller_mode_without_restoring_it() {
+        let iface = "can_missing";
+        let mut details = InterfaceDetails::new(1);
+        details.can.ctrl_mode = Some(CanCtrlModes::from_mode(CanCtrlMode::ListenOnly, false));
+        let outcome = attached_listen_only(iface, &details, false).unwrap();
+        assert_eq!(outcome.enforcement, ListenOnlyEnforcement::SoftwareOnly);
+        assert!(!outcome.restore_on_close);
+        assert!(attached_listen_only(iface, &details, true)
+            .unwrap_err()
+            .is_hw_listen_only_unavailable());
+
+        details.can.ctrl_mode = Some(CanCtrlModes::from_mode(CanCtrlMode::ListenOnly, true));
+        let outcome = attached_listen_only(iface, &details, true).unwrap();
+        assert_eq!(outcome.enforcement, ListenOnlyEnforcement::Hardware);
+        assert!(!outcome.restore_on_close);
+    }
+
+    #[test]
     fn fail_closed_gate_only_rejects_required_software_only() {
         let sw = HwListenOnlyOutcome {
             enforcement: ListenOnlyEnforcement::SoftwareOnly,
@@ -953,7 +1231,7 @@ mod tests {
             capabilities: AdapterCapabilitiesDto {
                 supports_fd: false,
                 supports_listen_only: true,
-                supports_hw_timestamps: true,
+                supports_hw_timestamps: false,
                 max_bitrate: 1_000_000,
                 is_virtual: false,
             },
@@ -979,6 +1257,154 @@ mod tests {
             Err(e) => e,
         };
         assert!(!err.is_hw_listen_only_unavailable(), "{err}");
+    }
+
+    #[test]
+    fn realtime_age_maps_into_monotonic_domain() {
+        let mono_now = 5_000_000;
+        let rt_now = 1_700_000_000_000_000;
+        // Frame received 10 ms ago.
+        assert_eq!(
+            realtime_to_monotonic_us(rt_now - 10_000, rt_now, mono_now),
+            mono_now - 10_000
+        );
+        // Future kernel timestamp (realtime step) clamps to now.
+        assert_eq!(
+            realtime_to_monotonic_us(rt_now + 1_000, rt_now, mono_now),
+            mono_now
+        );
+        // Age larger than the monotonic origin saturates at zero.
+        assert_eq!(realtime_to_monotonic_us(0, rt_now, mono_now), 0);
+    }
+
+    #[test]
+    fn decodes_raw_frame_bytes_by_mtu() {
+        let mut classic = [0u8; CAN_MTU];
+        classic[..4].copy_from_slice(&(0x1234_5678u32 | LINUX_CAN_EFF_FLAG).to_ne_bytes());
+        classic[4] = 3;
+        classic[8..11].copy_from_slice(&[1, 2, 3]);
+        let f = decode_frame_bytes(&classic, 2, 7).expect("classic");
+        assert_eq!(
+            (f.arb_id, f.dlc, f.flags, f.bus_id, f.timestamp_us),
+            (0x1234_5678, 3, FLAG_EXTENDED, 2, 7)
+        );
+        assert_eq!(f.payload(), &[1, 2, 3]);
+
+        let mut fd = [0u8; CANFD_MTU];
+        fd[..4].copy_from_slice(&0x123u32.to_ne_bytes());
+        fd[4] = 64;
+        fd[5] = libc::CANFD_BRS as u8;
+        fd[71] = 0xAA;
+        let f = decode_frame_bytes(&fd, 0, 1).expect("fd");
+        assert_eq!((f.arb_id, f.dlc, f.flags), (0x123, 64, FLAG_FD | FLAG_BRS));
+        assert_eq!(f.data[63], 0xAA);
+
+        assert!(decode_frame_bytes(&fd[..20], 0, 1).is_none());
+    }
+
+    /// Hand-built cmsg buffers for both kernel timestamp encodings.
+    #[test]
+    #[allow(unsafe_code)]
+    fn parses_old_and_new_timestamp_cmsgs() {
+        fn parse(cmsg_type: libc::c_int, payload: &[u8]) -> Option<u64> {
+            let mut cmsg = CmsgBuf([0; 64]);
+            // SAFETY: buffer is aligned and large enough for one cmsg with a <=16-byte payload.
+            unsafe {
+                let mut mhdr: libc::msghdr = std::mem::zeroed();
+                mhdr.msg_control = cmsg.0.as_mut_ptr().cast();
+                mhdr.msg_controllen = libc::CMSG_SPACE(payload.len() as u32) as _;
+                let c = libc::CMSG_FIRSTHDR(&mhdr);
+                (*c).cmsg_level = libc::SOL_SOCKET;
+                (*c).cmsg_type = cmsg_type;
+                (*c).cmsg_len = libc::CMSG_LEN(payload.len() as u32) as _;
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), libc::CMSG_DATA(c), payload.len());
+                parse_rx_timestamp_us(&mhdr)
+            }
+        }
+        let want = 1_700_000_000u64 * 1_000_000 + 123_456;
+        let mut new = [0u8; 16];
+        new[..8].copy_from_slice(&1_700_000_000i64.to_ne_bytes());
+        new[8..].copy_from_slice(&123_456_789i64.to_ne_bytes());
+        assert_eq!(parse(SO_TIMESTAMPNS_NEW, &new), Some(want));
+
+        let sec = 1_700_000_000 as libc::c_long;
+        let nsec = 123_456_789 as libc::c_long;
+        let mut old = Vec::new();
+        old.extend_from_slice(&sec.to_ne_bytes());
+        old.extend_from_slice(&nsec.to_ne_bytes());
+        assert_eq!(parse(SO_TIMESTAMPNS_OLD, &old), Some(want));
+
+        // Wrong size for the type, or unrelated type: ignored.
+        assert_eq!(parse(SO_TIMESTAMPNS_NEW, &new[..12]), None);
+        assert_eq!(parse(1, &new), None);
+    }
+
+    /// Frames queued in the socket and drained in one burst keep their kernel RX spacing.
+    #[test]
+    fn vcan_burst_keeps_kernel_rx_spacing() {
+        if !Path::new(SYS_CLASS_NET).join("vcan0").exists() {
+            eprintln!("vcan0 not present; skipping");
+            return;
+        }
+        // The monotonic epoch starts lazily at first use; age it past the burst so the
+        // realtime->monotonic mapping is not clamped to 0 in a freshly started test process.
+        let _ = now_monotonic_us();
+        std::thread::sleep(Duration::from_millis(200));
+        let desc = DeviceDescriptorDto {
+            device_id: "socketcan:vcan0".to_string(),
+            driver_id: "socketcan".to_string(),
+            channel_name: "vcan0".to_string(),
+            display_name: String::new(),
+            capabilities: AdapterCapabilitiesDto {
+                supports_fd: false,
+                supports_listen_only: true,
+                supports_hw_timestamps: false,
+                max_bitrate: 1_000_000,
+                is_virtual: true,
+            },
+        };
+        let cfg = ChannelConfig {
+            listen_only: false,
+            ..ChannelConfig::default()
+        };
+        let mut ch = SocketCanDriver::new()
+            .open_channel(&desc, &cfg)
+            .expect("open vcan0");
+        let tx = CanSocket::open("vcan0").expect("tx socket");
+        let id = StandardId::new(0x5A5).expect("id");
+        // Warm-up frame (different ID, filtered out below): the kernel arms RX timestamping via a
+        // deferred static key, so the first skb after SO_TIMESTAMPNS may be stamped at recv time.
+        let warm = CanDataFrame::new(StandardId::new(0x111).expect("id"), &[0]).expect("frame");
+        tx.write_frame(&warm).expect("write");
+        std::thread::sleep(Duration::from_millis(20));
+        for i in 0..3u8 {
+            let frame = CanDataFrame::new(id, &[i]).expect("frame");
+            tx.write_frame(&frame).expect("write");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        let mut batch = [RawCanFrame::zeroed(); 16];
+        let n = ch.recv_batch(&mut batch, 10).expect("recv");
+        let ours: Vec<u64> = batch[..n]
+            .iter()
+            .filter(|f| f.arb_id == 0x5A5)
+            .map(|f| f.timestamp_us)
+            .collect();
+        assert_eq!(ours.len(), 3, "got {n} frames");
+        for w in ours.windows(2) {
+            let dt = w[1].saturating_sub(w[0]);
+            assert!(
+                (7_000..=13_000).contains(&dt),
+                "delta {dt} us, expected ~10 ms; ts={ours:?} mono_now={} rt_now={}",
+                now_monotonic_us(),
+                duration_us(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                )
+            );
+        }
     }
 
     #[test]

@@ -4,6 +4,9 @@ use crate::drivers::cansub_drv::{CansubDriver, CANSUB_DRIVER_ID};
 use crate::drivers::gs_usb_drv::GsUsbDriver;
 use crate::drivers::mock_drv::MockCanDriver;
 use crate::drivers::probe::{KvaserDriver, PcanDriver, VectorXlDriver};
+use crate::drivers::remote_drv::{
+    self, RemoteDirectDriver, REMOTE_CLOUD_PREFIX, REMOTE_DIRECT_DRIVER_ID, REMOTE_DIRECT_PREFIX,
+};
 use crate::drivers::slcan_drv::SlcanDriver;
 #[cfg(target_os = "linux")]
 use crate::drivers::socketcan_drv::SocketCanDriver;
@@ -52,6 +55,7 @@ impl DriverRegistry {
         reg.register(Arc::new(KvaserDriver::new()));
         reg.register(Arc::new(VectorXlDriver::new()));
         reg.register_cansub(Arc::new(CansubDriver::new()));
+        reg.register(Arc::new(RemoteDirectDriver::new()));
         reg.register(Arc::new(MockCanDriver::new()));
         reg
     }
@@ -114,6 +118,7 @@ impl DriverRegistry {
     /// | `pcan` native PCAN-Basic (`PCANBasic.dll` / `libpcanbasic.so` / `libPCBUSB.dylib`, loaded at runtime) | **Fails before open**: `PCAN_LISTEN_ONLY` is set before `CAN_Initialize*`; if PCAN-Basic refuses it the channel is never initialized. After init the parameter is read back: `Hardware` only if it reads ON (or the read is unsupported but the pre-init set succeeded); otherwise the channel is uninitialized and the error returned. Without the flag a refused pre-init set is retried after init, and an unconfirmed mode is reported `SoftwareOnly`. On Linux, `peak_usb` `can*` interfaces are routed to `socketcan` first. |
     /// | `kvaser` / `gs_usb` native SDK paths | n/a today: no native backend opens a channel yet (they error or route to SocketCAN). |
     /// | `cansub` (CSS Electronics CANsub, TLS/WSS) | **Fails before open**: the full `PUT /api/can/{ch}/phy` with `listen_only = true` is applied before the channel WebSocket exists; any REST error aborts the open. Always `Hardware`. |
+    /// | `remote_direct` (remote `nexuscan agent`, WebSocket) | Agent controller in Listen-Only; `listen_only = false` = agent ACK mode. TX only after the agent accepts Arm (`SET_BUS_MODE{armTx}`, agent started with `--allow-remote-tx`); a reconnect disarms. Always `Hardware`. |
     /// | `mock` | n/a: `Virtual`, always allowed. |
     /// | any other / future driver keeping the trait default `SoftwareOnly` | **Closes after open**: this function calls [`CanChannel::close`] and drops the channel before returning, so it never reaches a bus-io thread. |
     pub fn open_by_device_id(
@@ -157,6 +162,15 @@ impl DriverRegistry {
             return Ok((actual_desc, ch));
         }
 
+        // 0b. Remote agent / cloud sources (read-only, no discovery).
+        if trimmed_id.starts_with(REMOTE_DIRECT_PREFIX)
+            || trimmed_id.starts_with(REMOTE_CLOUD_PREFIX)
+        {
+            let ch = remote_drv::open_by_device_id(trimmed_id, config)?;
+            let actual_desc = ch.descriptor().clone();
+            return Ok((actual_desc, ch));
+        }
+
         // 1. Check exact match among currently enumerated devices first (unless manual SLCAN port override is provided).
         let manual_serial_override = config
             .serial_port
@@ -170,7 +184,8 @@ impl DriverRegistry {
         {
             for drv in &self.drivers {
                 // CANsub ids took the fast path above; skip its (network) discovery here.
-                if drv.driver_id() == CANSUB_DRIVER_ID {
+                if drv.driver_id() == CANSUB_DRIVER_ID || drv.driver_id() == REMOTE_DIRECT_DRIVER_ID
+                {
                     continue;
                 }
                 if let Ok(devs) = drv.discover_devices() {

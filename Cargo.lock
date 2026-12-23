@@ -1530,6 +1530,7 @@ dependencies = [
  "getrandom 0.3.4",
  "indexmap",
  "libloading",
+ "nexus-cloud",
  "nexus-core",
  "nexus-netdb",
  "nexus-protocols",
@@ -1538,7 +1539,11 @@ dependencies = [
  "nix 0.29.0",
  "nusb",
  "parking_lot",
+ "rcgen",
+ "ring",
  "rustc-hash",
+ "rustix 1.1.6",
+ "rustls",
  "serde",
  "serde_json",
  "serialport",
@@ -1547,6 +1552,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tower-http",
+ "tungstenite 0.30.0",
 ]
 
 [[package]]

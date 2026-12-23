@@ -53,10 +53,20 @@ futures-lite = { workspace = true }
 libloading = { workspace = true }
 # CSS Electronics CANsub (TLS + REST + WSS, mDNS discovery) — all platforms (contract cansub-v1 §3.4).
 cansub-rs = { workspace = true, features = ["blocking", "discovery"] }
+# Remote agent source (`remote_direct:`, contract remote-device-v1 §3): WebSocket on our own
+# rustls stream (same pattern as cansub-rs), SHA-256 cert pin via ring (rustls' provider),
+# non-blocking socket wait via poll / WSAPoll.
+rustls = { workspace = true }
+tungstenite = { workspace = true }
+ring = "0.17"
+rustix = { version = "1.1", default-features = false, features = ["event", "std"] }
 
 [dev-dependencies]
 # `sim`: in-process CANsub emulator (`cansub::sim::SimHandle`) + `Device::connect_with_root` for tests.
 cansub-rs = { workspace = true, features = ["blocking", "discovery", "sim"] }
+# remote_wire tests: a real serialized `BridgeTelemetryFrame` must parse; TLS pin test cert.
+nexus-cloud = { workspace = true }
+rcgen = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 socketcan = { workspace = true }

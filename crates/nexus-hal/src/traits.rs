@@ -110,6 +110,16 @@ pub struct BusHealthSnapshot {
     pub rx_error_count: u32,
 }
 
+/// Hardware / software TX mode a remote `nexuscan agent` reported in its HELLO
+/// (contract remote-agent-hw-mode-v1 §0). Owned by the agent; the desktop only reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteAgentMode {
+    /// Agent controller in normal (ACK) mode; `false` = hardware Listen-Only.
+    pub hw_allow_tx: bool,
+    /// Agent lets `/ws/live` clients arm TX.
+    pub sw_allow_tx: bool,
+}
+
 impl Default for BusHealthSnapshot {
     fn default() -> Self {
         Self {
@@ -191,6 +201,14 @@ pub trait CanChannel: Send {
         Ok(())
     }
 
+    /// Arm Active Bus hook: called by the bus-io thread (the channel owner) when the operator
+    /// arms (`true`) or when TX is disarmed / Panic-stopped / torn down (`false`). An `Err` on
+    /// arm makes the arm fail (the bus stays disarmed). Disarm must not block for long and its
+    /// error is only logged. Default: no adapter-side arm state (local adapters).
+    fn set_tx_armed(&mut self, _armed: bool) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
     /// Cumulative number of received frames the driver itself had to discard (e.g. its bounded
     /// RX overflow ring was full). Polled by the bus-io thread on its health tick and added to
     /// the pipeline's `dropped_frames`, so driver-side loss is never silent. Must not block or
@@ -209,6 +227,12 @@ pub trait CanChannel: Send {
     /// "WebSocket ended: …"), for the `bus.hot_unplugged` log. Read once by the bus-io thread when
     /// it gives the channel up (cold path). Default: the driver does not track a cause.
     fn disconnect_reason(&self) -> Option<String> {
+        None
+    }
+
+    /// Mode last reported by a remote agent (polled on the bus-io health tick). Must not block.
+    /// Default: not a remote-agent channel.
+    fn remote_agent_mode(&self) -> Option<RemoteAgentMode> {
         None
     }
 }

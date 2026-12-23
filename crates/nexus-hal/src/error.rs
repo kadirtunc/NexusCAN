@@ -43,6 +43,11 @@ pub enum AdapterError {
     /// Driver-specific error message.
     #[error("Driver error: {0}")]
     Driver(String),
+
+    /// The adapter (e.g. a remote agent) refused to arm TX; the text is shown to the operator
+    /// verbatim as a [`HalError::SafetyLock`].
+    #[error("{0}")]
+    SafetyLock(String),
 }
 
 impl AdapterError {

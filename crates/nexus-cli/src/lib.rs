@@ -622,6 +622,8 @@ token = "nxc_tok_hwlo_test_1234567890"
                 rx_error_count: 0,
                 listen_only_enforcement: Some("virtual".to_string()),
                 connected_at_ms: None,
+                agent_hw_allow_tx: None,
+                agent_sw_allow_tx: None,
             }],
             frames: vec![
                 // Newer branch listed first in input to verify timestamp sorting!

@@ -30,7 +30,8 @@ pub struct DeviceDescriptorDto {
 /// User-requested bus connection parameters.
 ///
 /// Defaults to `listen_only = true` in accordance with NexusCAN field safety invariants.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `Debug` is hand-written so `remote_token` never reaches a log.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelConfigDto {
     pub bus_id: u8,
@@ -55,6 +56,9 @@ pub struct ChannelConfigDto {
     /// falling back to the software TX lock. Virtual channels are unaffected.
     #[serde(default)]
     pub require_hardware_listen_only: bool,
+    /// In-process agent policy: attach to an existing SocketCAN link without changing it.
+    #[serde(skip)]
+    pub socketcan_attach_only: bool,
     /// Network adapters (CSS Electronics CANsub): manually entered host / IP (`name[:port]`,
     /// `ipv4[:port]`, `[ipv6]:port`) used when mDNS cannot see the device (VPN, other subnet).
     #[serde(default)]
@@ -67,6 +71,42 @@ pub struct ChannelConfigDto {
     /// (cansub-v1 §2.6 rule 2). The UI must show this choice with a warning.
     #[serde(default)]
     pub network_accept_any_device: bool,
+    /// remote_direct: agent web token; remote_cloud: cloud session bearer. SECRET — never logged.
+    #[serde(default)]
+    pub remote_token: Option<String>,
+    /// remote_direct: pinned SHA-256 of the agent TLS cert DER ("AB:CD:…" or plain hex, case-insensitive).
+    #[serde(default)]
+    pub remote_tls_fingerprint: Option<String>,
+}
+
+impl std::fmt::Debug for ChannelConfigDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelConfigDto")
+            .field("bus_id", &self.bus_id)
+            .field("bitrate", &self.bitrate)
+            .field("data_bitrate", &self.data_bitrate)
+            .field("enable_fd", &self.enable_fd)
+            .field("listen_only", &self.listen_only)
+            .field("mock_fps_preset", &self.mock_fps_preset)
+            .field("driver_family", &self.driver_family)
+            .field("serial_port", &self.serial_port)
+            .field("serial_baud_rate", &self.serial_baud_rate)
+            .field("serial_dtr_rts", &self.serial_dtr_rts)
+            .field("adapter_channel", &self.adapter_channel)
+            .field(
+                "require_hardware_listen_only",
+                &self.require_hardware_listen_only,
+            )
+            .field("network_host", &self.network_host)
+            .field("network_device_id", &self.network_device_id)
+            .field("network_accept_any_device", &self.network_accept_any_device)
+            .field(
+                "remote_token",
+                &self.remote_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("remote_tls_fingerprint", &self.remote_tls_fingerprint)
+            .finish()
+    }
 }
 
 impl ChannelConfigDto {
@@ -93,9 +133,12 @@ impl Default for ChannelConfigDto {
             serial_dtr_rts: None,
             adapter_channel: None,
             require_hardware_listen_only: false,
+            socketcan_attach_only: false,
             network_host: None,
             network_device_id: None,
             network_accept_any_device: false,
+            remote_token: None,
+            remote_tls_fingerprint: None,
         }
     }
 }
@@ -123,6 +166,13 @@ pub struct BusHealthDto {
     /// changes (channel reopen). `None` from older builds or when not connected.
     #[serde(default)]
     pub connected_at_ms: Option<u64>,
+    /// Remote agent hardware mode (`true` = ACK mode, `false` = Listen-Only); `null` on
+    /// non-remote buses (remote-agent-hw-mode-v1 §2).
+    #[serde(default)]
+    pub agent_hw_allow_tx: Option<bool>,
+    /// Remote agent lets clients arm TX; `null` on non-remote buses.
+    #[serde(default)]
+    pub agent_sw_allow_tx: Option<bool>,
 }
 
 /// Decoded live signal sample keyed by dense `signal_id` (Plane 2 telemetry).
