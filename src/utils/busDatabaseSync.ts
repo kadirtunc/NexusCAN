@@ -106,8 +106,9 @@ async function runSyncPass(force: boolean): Promise<void> {
     if (!force && appliedSignatures.get(busId) === sig) continue;
     changed = true;
     try {
-      const schema = await apiSetBusDatabases(busId, collectBusFiles(busId));
-      databaseStore.setBusSchema(busId, schema);
+      const files = collectBusFiles(busId);
+      const schema = await apiSetBusDatabases(busId, files);
+      databaseStore.setBusSchema(busId, schema, files.length === 1 ? files[0].contentBase64 : null);
       appliedSignatures.set(busId, sig);
     } catch (err) {
       console.warn(`[busDatabaseSync] Bus ${busId + 1} database binding failed:`, err);

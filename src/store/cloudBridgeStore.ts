@@ -11,6 +11,8 @@ import { connectionStore } from './connectionStore';
 import { type ActiveDocumentTab, databaseStore } from './databaseStore';
 import { type NexusProjectFileV1, type QuickBarConnectionState, projectStore } from './projectStore';
 import { telemetryStore } from './telemetryStore';
+import { getAppVersionLabel } from './updateStore';
+import { t } from '../i18n';
 import type {
   DatabaseVersionDto,
   NetworkDatabaseSummaryDto,
@@ -148,10 +150,26 @@ export function toCloudCompatibleWorkspace(
   };
 }
 
+/** Login-free NXC-XXXX-XXXX pairing (`null` = no pairing in progress). */
+export interface CloudPairingState {
+  status: 'requesting' | 'waiting' | 'expired' | 'error';
+  code: string | null;
+  expiresAtMs: number | null;
+  error: string | null;
+}
+
+export interface CloudRecordingUploadState {
+  fileName: string;
+  phase: 'preparing' | 'uploading' | 'finalizing' | 'done' | 'error' | 'cancelled';
+  progressPct: number;
+  error: string | null;
+}
+
 export interface CloudBridgeHeaderSlice {
   modalOpen: boolean;
   status: CloudBridgeStatus;
   cloudCapturing: boolean;
+  captureSuspended: boolean;
   targetHz: CloudBridgeTargetHz;
   selectedProjectName: string | null;
   streamId: string | null;
@@ -199,6 +217,8 @@ export interface CloudBridgeStoreState {
   targetHz: CloudBridgeTargetHz;
   rateControlReason: string | null;
   cloudCapturing: boolean;
+  /** Capture is waiting for the bridge to come back (`CAPTURE_STATUS.suspended`). */
+  captureSuspended: boolean;
   activeCaptureSessionId: string | null;
   activeCaptureSessionName: string | null;
   capturedFramesCount: number;
@@ -206,6 +226,9 @@ export interface CloudBridgeStoreState {
   latencyMs: number;
   schemaSyncedName: string | null;
   schemaAckStatus: 'idle' | 'synced' | 'known' | 'upload_required';
+
+  pairing: CloudPairingState | null;
+  recordingUpload: CloudRecordingUploadState | null;
 
   // Workspace (.nexusproj.json) sync & Cloud Workspace Tab state
   syncingWorkspace: boolean;
@@ -257,6 +280,22 @@ const MAX_WS_BUFFERED_BYTES = 512_000;
 const HEARTBEAT_INTERVAL_MS = 2_000;
 const STANDBY_IDLE_SNAPSHOT_THRESHOLD_MS = 1_500;
 const COUNTER_NOTIFY_THROTTLE_MS = 250;
+const SCHEMA_ACK_TIMEOUT_MS = 3_000;
+const PAIRING_POLL_INTERVAL_MS = 2_000;
+// Mirror of NexusCANCloud src/contracts/{telemetry,sessions}.ts
+const BRIDGE_WS_SUBPROTOCOL = 'nexuscan.bridge.v1';
+const BRIDGE_WS_BEARER_PREFIX = 'bearer.';
+const RECORDING_UPLOAD_CONTENT_TYPE = 'application/octet-stream';
+export const RECORDING_UPLOAD_MAX_BYTES = 256 * 1024 * 1024;
+export const RECORDING_UPLOAD_ACCEPT = '.trc,.asc,.log,.csv,.blf,.mf4';
+
+const NO_CAPTURE = {
+  cloudCapturing: false,
+  captureSuspended: false,
+  activeCaptureSessionId: null,
+  activeCaptureSessionName: null,
+  capturedFramesCount: 0,
+} as const;
 
 const VALID_TARGET_HZ = new Set<number>([2, 10, 15, 20, 30, 60]);
 
@@ -276,17 +315,11 @@ export function normalizeCloudBaseUrl(rawUrl: string): string {
   return `https://${trimmed}`;
 }
 
-function buildBridgeWebSocketUrl(
-  cloudBaseUrl: string,
-  bridgeToken: string,
-  streamId: string,
-): string {
+/** The token travels only in the WebSocket subprotocol list, never in the URL (it would reach access logs). */
+function buildBridgeWebSocketUrl(cloudBaseUrl: string, streamId: string): string {
   const normalized = normalizeCloudBaseUrl(cloudBaseUrl);
   const wsOrigin = normalized.replace(/^http/i, 'ws');
-  const params = new URLSearchParams({
-    token: bridgeToken,
-    streamId,
-  });
+  const params = new URLSearchParams({ streamId });
   return `${wsOrigin}/api/bridge/ws?${params.toString()}`;
 }
 
@@ -395,14 +428,14 @@ let currentState: CloudBridgeStoreState = {
   desiredHz: persisted.desiredHz ?? 20,
   targetHz: persisted.desiredHz ?? 20,
   rateControlReason: null,
-  cloudCapturing: false,
-  activeCaptureSessionId: null,
-  activeCaptureSessionName: null,
-  capturedFramesCount: 0,
+  ...NO_CAPTURE,
   sentSnapshotsCount: 0,
   latencyMs: 0,
   schemaSyncedName: null,
   schemaAckStatus: 'idle',
+
+  pairing: null,
+  recordingUpload: null,
 
   syncingWorkspace: false,
   lastWorkspaceSyncAt: null,
@@ -440,6 +473,7 @@ let headerSlice: CloudBridgeHeaderSlice = {
   modalOpen: currentState.modalOpen,
   status: currentState.status,
   cloudCapturing: currentState.cloudCapturing,
+  captureSuspended: currentState.captureSuspended,
   targetHz: currentState.targetHz,
   selectedProjectName: currentState.selectedProjectName,
   streamId: currentState.streamId,
@@ -473,6 +507,8 @@ let syntheticSeqCounter = 1;
 let storesBound = false;
 let lifecycleInitialized = false;
 let prevConnectedBusCount = 0;
+let pairingAbort: AbortController | null = null;
+let recordingUploadAbort: AbortController | null = null;
 
 function persistCurrentSession(): void {
   if (typeof window === 'undefined') return;
@@ -512,6 +548,7 @@ function syncHeaderSliceAndNotify(): void {
     headerSlice.modalOpen !== currentState.modalOpen ||
     headerSlice.status !== currentState.status ||
     headerSlice.cloudCapturing !== currentState.cloudCapturing ||
+    headerSlice.captureSuspended !== currentState.captureSuspended ||
     headerSlice.targetHz !== currentState.targetHz ||
     headerSlice.selectedProjectName !== currentState.selectedProjectName ||
     headerSlice.streamId !== currentState.streamId ||
@@ -536,6 +573,7 @@ function syncHeaderSliceAndNotify(): void {
     modalOpen: currentState.modalOpen,
     status: currentState.status,
     cloudCapturing: currentState.cloudCapturing,
+    captureSuspended: currentState.captureSuspended,
     targetHz: currentState.targetHz,
     selectedProjectName: currentState.selectedProjectName,
     streamId: currentState.streamId,
@@ -600,6 +638,8 @@ function clearTimers(): void {
 function closeActiveSocketCleanly(reason = 'CLIENT_DISCONNECT'): void {
   const ws = activeWs;
   activeWs = null;
+  resetSchemaHandshake();
+  currentState = { ...currentState, ...NO_CAPTURE };
   if (heartbeatTimer !== null) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
@@ -680,7 +720,7 @@ function sendJsonOverWs(payload: Record<string, unknown>): boolean {
   }
 }
 
-function pushSchemaUpdateToCloud(schema: DatabaseSchemaDto | null): void {
+function pushSchemaUpdateToCloud(schema: DatabaseSchemaDto | null): boolean {
   const sent = sendJsonOverWs({
     type: 'BRIDGE_SCHEMA_UPDATE',
     schema,
@@ -694,6 +734,85 @@ function pushSchemaUpdateToCloud(schema: DatabaseSchemaDto | null): void {
     };
     emitFullChange();
   }
+  return sent;
+}
+
+/** SHA-256 (lowercase hex) of the raw file bytes; null when the bytes are unknown or unreadable. */
+async function sha256OfBase64(contentBase64: string | null): Promise<string | null> {
+  if (!contentBase64) return null;
+  try {
+    const bytes = Uint8Array.from(atob(contentBase64), (c) => c.charCodeAt(0));
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * HELLO -> SCHEMA_ACK exchange, one at a time per socket: the ACK carries no id, so overlapping
+ * HELLOs would be ambiguous. A schema change while one is in flight is picked up when it settles.
+ */
+interface SchemaHandshake {
+  schema: DatabaseSchemaDto | null;
+  /** null until HELLO is sent. */
+  timer: ReturnType<typeof setTimeout> | null;
+}
+let schemaHandshake: SchemaHandshake | null = null;
+/** Schema last announced on the active socket. */
+let announcedSchema: DatabaseSchemaDto | null = null;
+/** ACKs of timed-out HELLOs that may still arrive; they must not answer a newer HELLO. */
+let overdueSchemaAcks = 0;
+
+function resetSchemaHandshake(): void {
+  if (schemaHandshake?.timer) clearTimeout(schemaHandshake.timer);
+  schemaHandshake = null;
+  announcedSchema = null;
+  overdueSchemaAcks = 0;
+}
+
+async function beginSchemaHandshake(ws: WebSocket): Promise<void> {
+  const source = databaseStore.getPrimaryLiveSource();
+  const schema = source?.schema ?? null;
+  const handshake: SchemaHandshake = { schema, timer: null };
+  schemaHandshake = handshake;
+  announcedSchema = schema;
+
+  const schemaSha256 = await sha256OfBase64(source?.contentBase64 ?? null);
+  if (activeWs !== ws || schemaHandshake !== handshake) return;
+
+  sendJsonOverWs({
+    type: 'BRIDGE_HELLO',
+    deviceId: currentState.deviceId ?? 'auto',
+    projectId: currentState.selectedProjectId ?? 'auto',
+    appVersion: getAppVersionLabel(),
+    hostOs: resolveHostOs(),
+    targetHz: currentState.desiredHz,
+    schemaSha256,
+    activeDbName: schema ? schema.info.name : null,
+  });
+  handshake.timer = setTimeout(() => {
+    overdueSchemaAcks += 1;
+    settleSchemaHandshake(true);
+  }, SCHEMA_ACK_TIMEOUT_MS);
+}
+
+function settleSchemaHandshake(upload: boolean): void {
+  const handshake = schemaHandshake;
+  const ws = activeWs;
+  if (!handshake || handshake.timer === null || !ws) return;
+  clearTimeout(handshake.timer);
+
+  if (databaseStore.getPrimaryLiveSchema() !== handshake.schema) {
+    void beginSchemaHandshake(ws);
+    return;
+  }
+  if (upload && !pushSchemaUpdateToCloud(handshake.schema)) {
+    // Socket buffer is full: the schema is not droppable like a snapshot, so try again.
+    handshake.timer = setTimeout(() => settleSchemaHandshake(true), SCHEMA_ACK_TIMEOUT_MS);
+    return;
+  }
+  schemaHandshake = null;
 }
 
 const MAX_PENDING_CLOUD_CHRONO = 320;
@@ -878,9 +997,11 @@ function bindLocalStoresOnce(): void {
   );
 
   storeUnsubscribers.push(
-    databaseStore.subscribeSchemaChanges((schema) => {
-      if (activeWs && activeWs.readyState === WebSocket.OPEN) {
-        pushSchemaUpdateToCloud(schema);
+    databaseStore.subscribeSchemaChanges(() => {
+      const ws = activeWs;
+      if (!ws || ws.readyState !== WebSocket.OPEN || schemaHandshake) return;
+      if (databaseStore.getPrimaryLiveSchema() !== announcedSchema) {
+        void beginSchemaHandshake(ws);
       }
     }),
   );
@@ -914,6 +1035,40 @@ async function fetchCloudJson<T>(
     data: (parsed as T) ?? null,
     errorMessage: errMsg,
   };
+}
+
+/** Presigned PUT. XHR because `fetch` reports no upload progress; the browser streams `file` from disk. */
+function putFile(
+  url: string,
+  file: File,
+  signal: AbortSignal,
+  onProgress: (pct: number) => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('aborted'));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    let lastPct = 0;
+    xhr.upload.onprogress = (ev) => {
+      const pct = ev.total > 0 ? Math.floor((ev.loaded / ev.total) * 100) : 0;
+      if (pct === lastPct) return;
+      lastPct = pct;
+      onProgress(pct);
+    };
+    xhr.onload = () =>
+      xhr.status >= 200 && xhr.status < 300
+        ? resolve()
+        : reject(new Error(t('cloud.upload.errStorage', { status: xhr.status })));
+    // Status 0: network failure or a bucket without CORS for this origin.
+    xhr.onerror = () => reject(new Error(t('cloud.upload.errStorageUnreachable')));
+    xhr.onabort = () => reject(new Error('aborted'));
+    signal.addEventListener('abort', () => xhr.abort(), { once: true });
+    xhr.open('PUT', url);
+    xhr.setRequestHeader('Content-Type', RECORDING_UPLOAD_CONTENT_TYPE);
+    xhr.send(file);
+  });
 }
 
 interface ProvisionedBridgeResult {
@@ -950,7 +1105,7 @@ async function provisionBridgeSession(params: {
         deviceName: deviceLabel,
         hostname,
         hostOs,
-        nexusCanVersion: '0.1.0',
+        nexusCanVersion: getAppVersionLabel(),
         adapterSummary,
       }),
     },
@@ -1068,17 +1223,19 @@ function handleCloudInboundMessage(rawText: string): void {
 
   switch (parsed.type) {
     case 'SCHEMA_ACK': {
-      const ackStatus =
-        parsed.status === 'known'
-          ? 'known'
-          : parsed.status === 'upload_required'
-            ? 'upload_required'
-            : 'synced';
+      if (overdueSchemaAcks > 0) {
+        overdueSchemaAcks -= 1;
+        break;
+      }
+      if (!schemaHandshake?.timer) break;
+      const known = parsed.status === 'known';
       currentState = {
         ...currentState,
-        schemaAckStatus: ackStatus,
+        schemaAckStatus: known ? 'known' : 'upload_required',
+        schemaSyncedName: known ? (schemaHandshake.schema?.info.name ?? null) : null,
       };
       emitFullChange();
+      settleSchemaHandshake(!known);
       break;
     }
     case 'RATE_CONTROL': {
@@ -1095,7 +1252,8 @@ function handleCloudInboundMessage(rawText: string): void {
     case 'CAPTURE_STATUS': {
       currentState = {
         ...currentState,
-        cloudCapturing: Boolean(parsed.capturing),
+        cloudCapturing: parsed.capturing === true,
+        captureSuspended: parsed.capturing === true && parsed.suspended === true,
         activeCaptureSessionId:
           typeof parsed.activeSessionId === 'string' ? parsed.activeSessionId : null,
         activeCaptureSessionName:
@@ -1188,13 +1346,16 @@ function openBridgeSocket(): void {
 
   let ws: WebSocket;
   try {
-    const wsUrl = buildBridgeWebSocketUrl(cloudBaseUrl, bridgeToken, streamId);
-    ws = new WebSocket(wsUrl);
-  } catch (err) {
+    ws = new WebSocket(buildBridgeWebSocketUrl(cloudBaseUrl, streamId), [
+      BRIDGE_WS_SUBPROTOCOL,
+      BRIDGE_WS_BEARER_PREFIX + bridgeToken,
+    ]);
+  } catch {
     currentState = {
       ...currentState,
       status: 'error',
-      errorMessage: err instanceof Error ? err.message : 'Invalid Cloud WebSocket URL',
+      // The browser's own message can quote the subprotocol, i.e. the token.
+      errorMessage: 'Invalid Cloud WebSocket URL',
     };
     emitFullChange();
     scheduleReconnect();
@@ -1207,46 +1368,28 @@ function openBridgeSocket(): void {
     if (activeWs !== ws) return;
     reconnectAttempt = 0;
 
-    const currentSchema = databaseStore.getPrimaryLiveSchema();
     currentState = {
       ...currentState,
       status: 'streaming',
       errorMessage: null,
       targetHz: currentState.desiredHz,
-      schemaSyncedName: currentSchema ? currentSchema.info.name : null,
-      schemaAckStatus: currentSchema ? 'synced' : 'idle',
+      schemaSyncedName: null,
+      schemaAckStatus: 'idle',
     };
     emitFullChange();
 
-    // 1. Plane 1: Send BRIDGE_HELLO
-    sendJsonOverWs({
-      type: 'BRIDGE_HELLO',
-      deviceId,
-      projectId: selectedProjectId,
-      appVersion: '0.1.0',
-      hostOs: resolveHostOs(),
-      targetHz: currentState.desiredHz,
-      schemaSha256: null,
-      activeDbName: currentSchema ? currentSchema.info.name : null,
-    });
-
-    // 2. Plane 1: Immediately synchronize loaded .dbc/.kcd schema if present
-    if (currentSchema) {
+    // 1. Plane 1: BRIDGE_HELLO with the schema SHA; the full schema only follows if the cloud asks for it
+    void beginSchemaHandshake(ws).then(() => {
+      if (activeWs !== ws) return;
+      // 2. Plane 2: Immediate initial snapshot + RTT ping so NexusCANCloud displays active session within < 50ms
+      handleOutboundSnapshot(buildStandbyOrCurrentSnapshot(), false);
       sendJsonOverWs({
-        type: 'BRIDGE_SCHEMA_UPDATE',
-        schema: currentSchema,
-        activeDbName: currentSchema.info.name,
+        type: 'PING',
+        timestampMs: Date.now(),
       });
-    }
-
-    // 3. Plane 2: Immediate initial snapshot + RTT ping so NexusCANCloud displays active session within < 50ms
-    handleOutboundSnapshot(buildStandbyOrCurrentSnapshot(), false);
-    sendJsonOverWs({
-      type: 'PING',
-      timestampMs: Date.now(),
     });
 
-    // 4. Lightweight 2s heartbeat & standby telemetry pulse when local CAN buses are idle
+    // 3. Lightweight 2s heartbeat & standby telemetry pulse when local CAN buses are idle
     heartbeatTimer = setInterval(() => {
       if (activeWs !== ws || ws.readyState !== WebSocket.OPEN) {
         return;
@@ -1277,17 +1420,13 @@ function openBridgeSocket(): void {
   ws.onclose = (ev: CloseEvent) => {
     if (activeWs !== ws) return;
     activeWs = null;
+    resetSchemaHandshake();
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
 
-    currentState = {
-      ...currentState,
-      cloudCapturing: false,
-      activeCaptureSessionId: null,
-      activeCaptureSessionName: null,
-    };
+    currentState = { ...currentState, ...NO_CAPTURE };
 
     if (!shouldMaintainConnection) {
       currentState = {
@@ -1629,7 +1768,6 @@ export const cloudBridgeStore = {
 
     if (
       currentState.autoConnect &&
-      currentState.sessionToken &&
       currentState.bridgeToken &&
       currentState.deviceId &&
       currentState.selectedProjectId &&
@@ -1653,6 +1791,7 @@ export const cloudBridgeStore = {
     preferredProjectId?: string,
   ): Promise<void> {
     bindLocalStoresOnce();
+    cloudBridgeStore.cancelPairing();
     shouldMaintainConnection = false;
     clearTimers();
     closeActiveSocketCleanly('NEW_LOGIN');
@@ -1722,6 +1861,7 @@ export const cloudBridgeStore = {
     preferredProjectId?: string;
   }): Promise<void> {
     bindLocalStoresOnce();
+    cloudBridgeStore.cancelPairing();
     shouldMaintainConnection = false;
     clearTimers();
     closeActiveSocketCleanly('NEW_REGISTER');
@@ -2996,7 +3136,7 @@ export const cloudBridgeStore = {
   /** Resumes live streaming to the currently selected Cloud project (re-provisions if needed). */
   async resumeLiveStream(): Promise<void> {
     const projId = currentState.selectedProjectId;
-    if (!currentState.sessionToken || !projId) return;
+    if (!projId) return;
     if (currentState.bridgeToken && currentState.deviceId && currentState.streamId) {
       currentState = { ...currentState, autoConnect: true, errorMessage: null };
       persistCurrentSession();
@@ -3010,9 +3150,263 @@ export const cloudBridgeStore = {
   },
 
   /**
+   * Login-free pairing: shows an NXC code, polls until a signed-in cloud user approves it, then
+   * starts the live stream with the delivered device token. Resolves when approved, expired,
+   * failed or cancelled; the outcome is in `state.pairing` / `state.status`.
+   */
+  async startPairing(cloudUrlInput: string): Promise<void> {
+    bindLocalStoresOnce();
+    cloudBridgeStore.cancelPairing();
+    const abort = new AbortController();
+    const { signal } = abort;
+    pairingAbort = abort;
+    const baseUrl = normalizeCloudBaseUrl(cloudUrlInput);
+    const post = (path: string, body: Record<string, string>) =>
+      fetchCloudJson<Record<string, unknown>>(`${baseUrl}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal,
+      });
+    const setPairing = (pairing: CloudPairingState): void => {
+      currentState = { ...currentState, pairing, errorMessage: null };
+      emitFullChange();
+    };
+
+    setPairing({ status: 'requesting', code: null, expiresAtMs: null, error: null });
+    try {
+      const init = await post('/api/bridge/pair/request', {
+        deviceName: `NexusCAN — ${resolveHostname()}`.slice(0, 100),
+        hostname: resolveHostname().slice(0, 120),
+        hostOs: resolveHostOs().slice(0, 80),
+        nexusCanVersion: getAppVersionLabel().slice(0, 32),
+        adapterSummary: resolveAdapterSummary().slice(0, 160),
+      });
+      const code = init.data?.pairingCode;
+      const pollToken = init.data?.pollToken;
+      const expiresInSec = init.data?.expiresInSec;
+      if (
+        !init.ok ||
+        typeof code !== 'string' ||
+        typeof pollToken !== 'string' ||
+        typeof expiresInSec !== 'number'
+      ) {
+        throw new Error(init.errorMessage ?? t('cloud.err.invalidResponse'));
+      }
+      const expiresAtMs = Date.now() + expiresInSec * 1_000;
+      setPairing({ status: 'waiting', code, expiresAtMs, error: null });
+
+      for (;;) {
+        await new Promise((resolve) => setTimeout(resolve, PAIRING_POLL_INTERVAL_MS));
+        if (signal.aborted) return;
+        // A dropped poll is retried until the code expires.
+        const poll = await post('/api/bridge/pair/poll', { pollToken }).catch(() => null);
+        if (signal.aborted) return;
+
+        if (poll?.ok && poll.data?.status === 'approved') {
+          const token = poll.data.tokenOnce;
+          const projectId = poll.data.projectId;
+          const device = isPlainObject(poll.data.device) ? poll.data.device : null;
+          if (
+            typeof token !== 'string' ||
+            typeof projectId !== 'string' ||
+            typeof device?.id !== 'string'
+          ) {
+            throw new Error(t('cloud.err.invalidResponse'));
+          }
+          currentState = {
+            ...currentState,
+            pairing: null,
+            errorMessage: null,
+            cloudBaseUrl: baseUrl,
+            autoConnect: true,
+            selectedOrgId: typeof device.orgId === 'string' ? device.orgId : null,
+            selectedProjectId: projectId,
+            selectedProjectName: typeof device.projectName === 'string' ? device.projectName : null,
+            selectedProjectSlug: null,
+            bridgeToken: token,
+            deviceId: device.id,
+            deviceName: typeof device.name === 'string' ? device.name : null,
+            streamId: device.id,
+            sentSnapshotsCount: 0,
+            latencyMs: 0,
+          };
+          persistCurrentSession();
+          shouldMaintainConnection = true;
+          reconnectAttempt = 0;
+          openBridgeSocket();
+          return;
+        }
+        if (poll?.data?.status === 'expired' || Date.now() >= expiresAtMs) {
+          setPairing({ status: 'expired', code: null, expiresAtMs: null, error: null });
+          return;
+        }
+        if (poll && !poll.ok && poll.status < 500 && poll.status !== 429) {
+          throw new Error(poll.errorMessage ?? t('cloud.err.invalidResponse'));
+        }
+      }
+    } catch (err) {
+      if (signal.aborted) return;
+      setPairing({
+        status: 'error',
+        code: null,
+        expiresAtMs: null,
+        error:
+          err instanceof TypeError
+            ? t('cloud.err.unreachable', { url: baseUrl })
+            : err instanceof Error
+              ? err.message
+              : String(err),
+      });
+    } finally {
+      if (pairingAbort === abort) pairingAbort = null;
+    }
+  },
+
+  cancelPairing(): void {
+    pairingAbort?.abort();
+    pairingAbort = null;
+    if (!currentState.pairing) return;
+    currentState = { ...currentState, pairing: null };
+    emitFullChange();
+  },
+
+  /**
+   * Starts/stops the cloud-side capture of this stream. Needs a signed-in engineer; the resulting
+   * state arrives over the bridge as CAPTURE_STATUS.
+   */
+  async setCloudCapture(action: 'START_CAPTURE' | 'STOP_CAPTURE'): Promise<void> {
+    const { sessionToken, cloudBaseUrl, streamId } = currentState;
+    if (!sessionToken || !streamId) throw new Error(t('cloud.err.signInRequired'));
+    const res = await fetchCloudJson<unknown>(
+      `${cloudBaseUrl}/api/live/${encodeURIComponent(streamId)}/capture`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({ action }),
+      },
+    );
+    if (!res.ok) {
+      throw new Error(
+        res.status === 403 ? t('cloud.err.engineerRequired') : (res.errorMessage ?? `HTTP ${res.status}`),
+      );
+    }
+  },
+
+  /**
+   * Uploads a trace file straight to object storage (presigned PUT, streamed from disk by the
+   * WebView) and queues its ingestion. The outcome is in `state.recordingUpload`.
+   */
+  async uploadRecording(projectId: string, file: File): Promise<void> {
+    const { sessionToken, cloudBaseUrl } = currentState;
+    if (!sessionToken || recordingUploadAbort) return;
+    const abort = new AbortController();
+    const { signal } = abort;
+    recordingUploadAbort = abort;
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    };
+    const setUpload = (patch: Partial<CloudRecordingUploadState>): void => {
+      // Null after a logout: nothing left to report to.
+      if (!currentState.recordingUpload) return;
+      currentState = {
+        ...currentState,
+        recordingUpload: { ...currentState.recordingUpload, ...patch },
+      };
+      emitFullChange();
+    };
+    const requireOk = <T,>(res: Awaited<ReturnType<typeof fetchCloudJson<T>>>): T => {
+      if (res.ok && res.data) return res.data;
+      throw new Error(
+        res.status === 403 ? t('cloud.err.engineerRequired') : (res.errorMessage ?? `HTTP ${res.status}`),
+      );
+    };
+
+    /** Set while the cloud holds an empty session that a failed or cancelled upload must remove. */
+    let emptySessionId: string | null = null;
+    currentState = {
+      ...currentState,
+      recordingUpload: { fileName: file.name, phase: 'preparing', progressPct: 0, error: null },
+    };
+    emitFullChange();
+    try {
+      if (file.size > RECORDING_UPLOAD_MAX_BYTES) {
+        throw new Error(t('cloud.upload.errTooLarge', { max: RECORDING_UPLOAD_MAX_BYTES / 1024 ** 2 }));
+      }
+      const ticket = requireOk(
+        await fetchCloudJson<Record<string, unknown>>(
+          `${cloudBaseUrl}/api/projects/${encodeURIComponent(projectId)}/recordings/upload-url`,
+          {
+            method: 'POST',
+            headers,
+            signal,
+            body: JSON.stringify({
+              name: file.name.slice(0, 160),
+              fileName: file.name,
+              sizeBytes: file.size,
+            }),
+          },
+        ),
+      );
+      const sessionId = isPlainObject(ticket.session) ? ticket.session.id : null;
+      const uploadUrl = isPlainObject(ticket.uploadTicket) ? ticket.uploadTicket.uploadUrl : null;
+      if (typeof sessionId !== 'string' || typeof uploadUrl !== 'string') {
+        throw new Error(t('cloud.err.invalidResponse'));
+      }
+      emptySessionId = sessionId;
+
+      setUpload({ phase: 'uploading' });
+      await putFile(uploadUrl, file, signal, (progressPct) => setUpload({ progressPct }));
+
+      // From here the cloud owns the bytes: no cancel, no clean-up.
+      emptySessionId = null;
+      setUpload({ phase: 'finalizing', progressPct: 100 });
+      requireOk(
+        await fetchCloudJson<unknown>(
+          `${cloudBaseUrl}/api/projects/${encodeURIComponent(projectId)}/recordings/${encodeURIComponent(sessionId)}/complete`,
+          { method: 'POST', headers, body: JSON.stringify({ background: true }) },
+        ),
+      );
+      setUpload({ phase: 'done' });
+    } catch (err) {
+      if (emptySessionId) {
+        void fetch(`${cloudBaseUrl}/api/recordings/${encodeURIComponent(emptySessionId)}`, {
+          method: 'DELETE',
+          mode: 'cors',
+          headers: { Authorization: headers.Authorization },
+        }).catch(() => undefined);
+      }
+      if (signal.aborted) {
+        setUpload({ phase: 'cancelled' });
+      } else {
+        setUpload({
+          phase: 'error',
+          error:
+            err instanceof TypeError
+              ? t('cloud.err.unreachable', { url: cloudBaseUrl })
+              : err instanceof Error
+                ? err.message
+                : String(err),
+        });
+      }
+    } finally {
+      recordingUploadAbort = null;
+    }
+  },
+
+  cancelRecordingUpload(): void {
+    recordingUploadAbort?.abort();
+  },
+
+  /**
    * Cleanly closes the WebSocket bridge and clears stored cloud credentials.
    */
   async disconnectAndLogout(): Promise<void> {
+    cloudBridgeStore.cancelRecordingUpload();
     shouldMaintainConnection = false;
     clearTimers();
     closeActiveSocketCleanly('USER_LOGOUT');
@@ -3029,10 +3423,7 @@ export const cloudBridgeStore = {
       deviceId: null,
       deviceName: null,
       streamId: null,
-      cloudCapturing: false,
-      activeCaptureSessionId: null,
-      activeCaptureSessionName: null,
-      capturedFramesCount: 0,
+      recordingUpload: null,
       sentSnapshotsCount: 0,
       latencyMs: 0,
       schemaSyncedName: null,
@@ -3090,6 +3481,8 @@ if (viteHot) {
   viteHot.dispose((data: Record<string, unknown>) => {
     data.wasInitialized = lifecycleInitialized;
     shouldMaintainConnection = false;
+    pairingAbort?.abort();
+    recordingUploadAbort?.abort();
     clearTimers();
     closeActiveSocketCleanly('HMR_RELOAD');
     while (storeUnsubscribers.length > 0) {

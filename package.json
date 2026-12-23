@@ -43,7 +43,8 @@
     "lint:theme:strict": "node scripts/check-theme-tokens.mjs --strict",
     "test:onboarding": "esbuild src/onboarding/onboarding.test.ts --bundle --platform=node --format=esm | node --input-type=module",
     "test:remotemode": "esbuild src/store/remoteBusMode.test.ts --bundle --platform=node --format=esm | node --input-type=module",
-    "test:updates": "esbuild src/store/updateStore.test.ts --bundle --platform=node --format=esm | node --input-type=module"
+    "test:updates": "esbuild src/store/updateStore.test.ts --bundle --platform=node --format=esm | node --input-type=module",
+    "test:cloudbridge": "esbuild src/store/cloudBridge.test.ts --bundle --platform=node --format=esm | node --input-type=module"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

@@ -1244,6 +1244,22 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         {/* Right corner of the menu bar */}
         <div className="flex flex-nowrap items-center gap-2 shrink-0 text-[12px] font-mono tabular-nums">
+          {cloudOn && cloudHeader.cloudCapturing && (
+            <button
+              type="button"
+              onClick={() => databaseStore.setActiveDocTab('cloud')}
+              style={
+                cloudHeader.captureSuspended
+                  ? { backgroundColor: 'var(--status-warn-bg)', borderColor: 'var(--status-warn)', color: 'var(--status-warn)' }
+                  : { backgroundColor: 'var(--status-critical-bg)', borderColor: 'var(--status-critical)', color: 'var(--status-critical)' }
+              }
+              className="h-[28px] px-2.5 border flex items-center gap-1.5 text-[12px] font-semibold hover:opacity-90 cursor-pointer shrink-0 rounded-[3px]"
+              title={t('shell.topbar.cloudRecTooltip')}
+            >
+              <span className="w-2 h-2 rounded-full shrink-0 bg-current" />
+              {t(cloudHeader.captureSuspended ? 'shell.topbar.cloudRecSuspended' : 'shell.topbar.cloudRec')}
+            </button>
+          )}
           {!cloudOn ? null : cloudHeader.isAuthenticated ? (
             <>
               {/* Organization Indicator / Selector */}
@@ -1337,8 +1353,10 @@ export const TopBar: React.FC<TopBarProps> = ({
               title={t('shell.topbar.localModeBtnTooltip')}
               aria-label={t('shell.topbar.localModeBtnTooltip')}
             >
-              <span className="w-2 h-2 rounded-full bg-muted shrink-0" />
-              <span className="@max-[1400px]:hidden">{t('shell.topbar.localModeBtn')}</span>
+              <span className={`w-2 h-2 rounded-full shrink-0 ${isStreaming ? 'bg-nominal' : 'bg-muted'}`} />
+              <span className="@max-[1400px]:hidden">
+                {isStreaming ? `LIVE ${cloudHeader.targetHz}Hz` : t('shell.topbar.localModeBtn')}
+              </span>
             </button>
           )}
 

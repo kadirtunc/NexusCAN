@@ -138,6 +138,8 @@ let currentState: DatabaseStoreState = {
 
 const listeners = new Set<() => void>();
 const schemaListeners = new Set<(schema: DatabaseSchemaDto | null) => void>();
+/** Raw file (base64) behind a bus schema, only when that schema was compiled from exactly one file. */
+const singleFileSources = new WeakMap<DatabaseSchemaDto, string>();
 
 function emitChange(): void {
   for (const listener of listeners) {
@@ -303,6 +305,19 @@ export const databaseStore = {
     return firstCatalogWithSchema?.schema ?? null;
   },
 
+  /**
+   * `getPrimaryLiveSchema()` plus the raw file it was compiled from. `contentBase64` is null when
+   * the schema does not map to exactly one known file (e.g. several files merged on one bus).
+   */
+  getPrimaryLiveSource(): { schema: DatabaseSchemaDto; contentBase64: string | null } | null {
+    const schema = databaseStore.getPrimaryLiveSchema();
+    if (!schema) return null;
+    const contentBase64 =
+      singleFileSources.get(schema) ??
+      currentState.databases.find((d) => d.schema === schema)?.contentBase64;
+    return { schema, contentBase64: contentBase64 || null };
+  },
+
   /** Finds the first bus (ascending) whose bound schema contains `messageKey`. */
   findBusForMessage(messageKey: string): number | null {
     for (const [busId, lookup] of currentState.busSchemas) {
@@ -311,7 +326,13 @@ export const databaseStore = {
     return null;
   },
 
-  setBusSchema(busId: number, schema: DatabaseSchemaDto | null): void {
+  /** `sourceBase64`: the raw file, only if `schema` was compiled from that single file. */
+  setBusSchema(
+    busId: number,
+    schema: DatabaseSchemaDto | null,
+    sourceBase64: string | null = null,
+  ): void {
+    if (schema && sourceBase64) singleFileSources.set(schema, sourceBase64);
     const nextMap = new Map<number, BusSchemaLookup>(currentState.busSchemas);
     if (schema === null) {
       nextMap.delete(busId);

@@ -161,6 +161,9 @@ export const shellTr = {
   'shell.topbar.orgLoading': 'Org: Yükleniyor…',
   'shell.topbar.cloudBadgeTooltip': "Sağ Project Explorer'da Cloud sekmesini aç",
   'shell.topbar.localModeBtn': '☁ Yerel Mod · Giriş Yap',
+  'shell.topbar.cloudRec': 'BULUT KAYDI',
+  'shell.topbar.cloudRecSuspended': 'BULUT KAYDI ASKIDA',
+  'shell.topbar.cloudRecTooltip': 'Canlı yayın bulutta kaydediliyor. Kayıt denetimi için Cloud sekmesini aç.',
   'shell.topbar.localModeBtnTooltip': "NexusCANCloud'a giriş yapın",
 
   // TopBar Notifications
@@ -723,6 +726,9 @@ export const shellEn: Record<keyof typeof shellTr, string> = {
   'shell.topbar.orgLoading': 'Org: Loading…',
   'shell.topbar.cloudBadgeTooltip': 'Open Cloud tab in right Project Explorer',
   'shell.topbar.localModeBtn': '☁ Local Mode · Sign In',
+  'shell.topbar.cloudRec': 'CLOUD REC',
+  'shell.topbar.cloudRecSuspended': 'CLOUD REC SUSPENDED',
+  'shell.topbar.cloudRecTooltip': 'The live stream is being recorded in the cloud. Open the Cloud tab to control it.',
   'shell.topbar.localModeBtnTooltip': 'Sign In to NexusCANCloud',
 
   // TopBar Notifications

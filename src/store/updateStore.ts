@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { apiCheckForUpdate, apiGetAppVersion, isTauri, UPDATES_UNSUPPORTED } from '../services/ipcClient';
 import { t } from '../i18n';
+import { version as PACKAGE_VERSION } from '../../package.json';
 import type { AppVersionDto, UpdateCheckDto } from '../types/update';
 
 export const UPDATES_STORAGE_KEY = 'nexuscan.updates.v1';
@@ -189,6 +190,13 @@ export const updateStore = {
     return () => clearTimeout(id);
   },
 };
+
+/** Version reported to other systems, same form as the release tag; browser mode knows only the package version. */
+export function getAppVersionLabel(): string {
+  const v = state.appVersion;
+  if (v === null) return PACKAGE_VERSION;
+  return v.build === null ? v.version : `${v.version}-build.${v.build}`;
+}
 
 export function useUpdateStore(): UpdatesState {
   return useSyncExternalStore(updateStore.subscribe, updateStore.getState, updateStore.getState);

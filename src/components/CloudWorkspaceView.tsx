@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Building2,
   Cable,
   ChevronRight,
+  Circle,
   Cloud,
   CloudDownload,
   CloudUpload,
@@ -12,6 +13,7 @@ import {
   GitCompare,
   Grid,
   LayoutGrid,
+  Link2,
   Lock,
   LogOut,
   Play,
@@ -28,6 +30,8 @@ import {
   type CloudBridgeTargetHz,
   cloudBridgeStore,
   normalizeCloudBaseUrl,
+  RECORDING_UPLOAD_ACCEPT,
+  RECORDING_UPLOAD_MAX_BYTES,
   useCloudBridgeHeader,
   useCloudBridgeStore,
 } from '../store/cloudBridgeStore';
@@ -147,6 +151,10 @@ export const CloudWorkspaceView: React.FC<CloudWorkspaceViewProps> = ({
   const [isRegisterMode, setIsRegisterMode] = useState<boolean>(false);
   const [authBusy, setAuthBusy] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  /** Paired without an account: show the sign-in form instead of the paired-device panel. */
+  const [showSignIn, setShowSignIn] = useState<boolean>(false);
+  const [captureBusy, setCaptureBusy] = useState<boolean>(false);
+  const uploadInputRef = useRef<HTMLInputElement>(null);
 
   const [isSyncingCloud, setIsSyncingCloud] = useState<boolean>(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
@@ -688,10 +696,37 @@ export const CloudWorkspaceView: React.FC<CloudWorkspaceViewProps> = ({
     });
   };
 
+  const handleToggleCapture = async (): Promise<void> => {
+    setCaptureBusy(true);
+    try {
+      await cloudBridgeStore.setCloudCapture(
+        cloudState.cloudCapturing ? 'STOP_CAPTURE' : 'START_CAPTURE',
+      );
+    } catch (err) {
+      onStatusMessage({
+        kind: 'error',
+        message: t('cloud.capture.failed', {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      });
+    } finally {
+      setCaptureBusy(false);
+    }
+  };
+
+  const upload = cloudState.recordingUpload;
+  const uploadActive =
+    upload !== null &&
+    (upload.phase === 'preparing' || upload.phase === 'uploading' || upload.phase === 'finalizing');
+
   // ==========================================================================
   // RENDER: NOT LOGGED IN VIEW
   // ==========================================================================
   if (!isLoggedIn) {
+    const pairing = cloudState.pairing;
+    const isPaired = Boolean(cloudState.bridgeToken);
+    const showForm = !pairing && (!isPaired || showSignIn);
+    const loggedOutError = authError ?? pairing?.error ?? cloudState.errorMessage;
     return (
       <div className="flex-1 min-h-0 flex flex-col">
       <GuideStrip pageId="cloud" />
@@ -748,12 +783,123 @@ export const CloudWorkspaceView: React.FC<CloudWorkspaceViewProps> = ({
               </div>
             </div>
 
-            {authError && (
+            {loggedOutError && (
               <div className="p-2.5 border border-red-500/40 bg-red-950/20 text-red-400 text-[12px] font-medium rounded-[2px]">
-                {authError}
+                {loggedOutError}
               </div>
             )}
 
+            {pairing && (
+              <div className="space-y-3 text-[12px]" aria-live="polite">
+                <span className="font-semibold block">{t('cloud.pair.title')}</span>
+                {pairing.status === 'requesting' && (
+                  <p className="text-[var(--text-secondary)]">{t('cloud.pair.requesting')}</p>
+                )}
+                {pairing.status === 'waiting' && (
+                  <>
+                    <div
+                      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-strong)' }}
+                      className="border py-3 text-center font-mono tabular-nums text-[20px] font-semibold select-text rounded-[2px]"
+                    >
+                      {pairing.code}
+                    </div>
+                    <p className="text-[var(--text-secondary)] leading-relaxed">{t('cloud.pair.instructions')}</p>
+                    {pairing.expiresAtMs !== null && (
+                      <p className="font-mono tabular-nums text-[11px] text-[var(--text-muted)]">
+                        {t('cloud.pair.validUntil', { time: new Date(pairing.expiresAtMs).toLocaleTimeString() })}
+                      </p>
+                    )}
+                  </>
+                )}
+                {pairing.status === 'expired' && (
+                  <p style={{ color: 'var(--status-warn)' }}>{t('cloud.pair.expired')}</p>
+                )}
+                <div className="flex items-center gap-2">
+                  {(pairing.status === 'expired' || pairing.status === 'error') && (
+                    <button
+                      type="button"
+                      onClick={() => void cloudBridgeStore.startPairing(authBaseUrl)}
+                      style={{ borderColor: 'var(--status-focus)', color: 'var(--status-focus)' }}
+                      className="h-[26px] px-3 border font-semibold cursor-pointer flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      {t('cloud.pair.retry')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => cloudBridgeStore.cancelPairing()}
+                    style={{ borderColor: 'var(--border-strong)' }}
+                    className="h-[26px] px-3 border font-semibold cursor-pointer flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    {t('cloud.pair.cancel')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!pairing && !showForm && (
+              <div className="space-y-3 text-[12px]">
+                <span className="font-semibold block">{t('cloud.pair.pairedTitle')}</span>
+                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+                  <dt className="text-[var(--text-secondary)]">{t('cloud.pair.device')}</dt>
+                  <dd className="truncate">{cloudState.deviceName ?? cloudState.deviceId}</dd>
+                  <dt className="text-[var(--text-secondary)]">{t('cloud.pair.project')}</dt>
+                  <dd className="truncate">{cloudState.selectedProjectName ?? cloudState.selectedProjectId}</dd>
+                </dl>
+                <div className="font-mono tabular-nums text-[11px] text-[var(--text-secondary)]">
+                  {cloudState.status === 'streaming'
+                    ? `${t('cloud.toolbar.livePill', { hz: cloudState.targetHz })} • ${t('cloud.live.sentPackets', { count: cloudState.sentSnapshotsCount })}`
+                    : isBridgeActive
+                      ? t('cloud.toolbar.connecting')
+                      : t('cloud.toolbar.offline')}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {isBridgeActive ? (
+                    <button
+                      type="button"
+                      onClick={handleStopLiveStream}
+                      style={{ borderColor: 'var(--status-critical)', color: 'var(--status-critical)' }}
+                      className="h-[26px] px-3 border font-semibold cursor-pointer flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <Square className="w-3.5 h-3.5" />
+                      {t('cloud.live.stopBtn')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void cloudBridgeStore.resumeLiveStream()}
+                      style={{ borderColor: 'var(--status-nominal)', color: 'var(--status-nominal)' }}
+                      className="h-[26px] px-3 border font-semibold cursor-pointer flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      {t('cloud.toolbar.startStream')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void cloudBridgeStore.disconnectAndLogout()}
+                    style={{ borderColor: 'var(--border-strong)' }}
+                    className="h-[26px] px-3 border font-semibold cursor-pointer flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    {t('cloud.pair.unpair')}
+                  </button>
+                </div>
+                <p className="text-[var(--text-secondary)] leading-relaxed">{t('cloud.pair.limits')}</p>
+                <button
+                  type="button"
+                  onClick={() => setShowSignIn(true)}
+                  style={{ color: 'var(--status-focus)' }}
+                  className="hover:underline cursor-pointer font-medium"
+                >
+                  {t('cloud.pair.signIn')}
+                </button>
+              </div>
+            )}
+
+            {showForm && (<>
             <form onSubmit={(e) => void handleLoginSubmit(e)} className="space-y-3.5 text-[12px]">
               <div>
                 <label className="block text-[11.5px] font-medium text-[var(--text-secondary)] mb-1">
@@ -861,6 +1007,38 @@ export const CloudWorkspaceView: React.FC<CloudWorkspaceViewProps> = ({
                 {isRegisterMode ? t('cloud.auth.switchLogin') : t('cloud.auth.switchRegister')}
               </button>
             </div>
+
+            <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+              {isPaired ? (
+                <button
+                  type="button"
+                  onClick={() => setShowSignIn(false)}
+                  style={{ color: 'var(--status-focus)' }}
+                  className="hover:underline cursor-pointer font-medium"
+                >
+                  {t('cloud.pair.back')}
+                </button>
+              ) : (
+                <>
+                  <span>{t('cloud.pair.orDivider')}</span>
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={() => {
+                      setAuthError(null);
+                      setShowSignIn(false);
+                      void cloudBridgeStore.startPairing(authBaseUrl);
+                    }}
+                    style={{ borderColor: 'var(--status-focus)', color: 'var(--status-focus)' }}
+                    className="h-[26px] px-3 border font-semibold cursor-pointer flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    {t('cloud.pair.btn')}
+                  </button>
+                </>
+              )}
+            </div>
+            </>)}
           </div>
 
           {/* Right: Cloud Highlights */}
@@ -1806,6 +1984,20 @@ export const CloudWorkspaceView: React.FC<CloudWorkspaceViewProps> = ({
                           <Square className="w-3.5 h-3.5" />
                           <span>{t('cloud.live.stopBtn')}</span>
                         </button>
+                        <button
+                          type="button"
+                          disabled={captureBusy || cloudState.status !== 'streaming'}
+                          onClick={() => void handleToggleCapture()}
+                          style={{ borderColor: 'var(--status-critical)', color: 'var(--status-critical)' }}
+                          className="h-[26px] px-3 border font-semibold cursor-pointer flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                          {cloudState.cloudCapturing ? (
+                            <Square className="w-3.5 h-3.5" />
+                          ) : (
+                            <Circle className="w-3.5 h-3.5" />
+                          )}
+                          <span>{t(cloudState.cloudCapturing ? 'cloud.capture.stop' : 'cloud.capture.start')}</span>
+                        </button>
                         <div className="flex items-center gap-2 font-mono text-[10px] tabular-nums text-emerald-400">
                           <span>{t('cloud.live.sentPackets', { count: cloudState.sentSnapshotsCount })}</span>
                           <span>•</span>
@@ -1824,6 +2016,98 @@ export const CloudWorkspaceView: React.FC<CloudWorkspaceViewProps> = ({
                       <span>{t('cloud.live.browserLive')}</span>
                     </a>
                   </div>
+
+                  {isInspectedStreaming && cloudState.cloudCapturing && (
+                    <div
+                      className="font-mono text-[10px] tabular-nums font-semibold"
+                      style={{ color: cloudState.captureSuspended ? 'var(--status-warn)' : 'var(--status-critical)' }}
+                    >
+                      {t(cloudState.captureSuspended ? 'cloud.capture.suspended' : 'cloud.capture.active', {
+                        name: cloudState.activeCaptureSessionName ?? '—',
+                        count: cloudState.capturedFramesCount,
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Recording file upload (presigned PUT, never through the bridge) */}
+                <div
+                  style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-strong)' }}
+                  className="p-4 border space-y-3 rounded-[2px]"
+                >
+                  <div className="flex items-center gap-2">
+                    <CloudUpload className="w-4 h-4" style={{ color: 'var(--status-focus)' }} />
+                    <span className="font-semibold text-[13px]">{t('cloud.upload.title')}</span>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                    {t('cloud.upload.desc', { max: RECORDING_UPLOAD_MAX_BYTES / 1024 ** 2 })}
+                  </p>
+                  <input
+                    ref={uploadInputRef}
+                    type="file"
+                    accept={RECORDING_UPLOAD_ACCEPT}
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (file) void cloudBridgeStore.uploadRecording(inspectedProject.id, file);
+                    }}
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {uploadActive ? (
+                      <button
+                        type="button"
+                        disabled={upload.phase === 'finalizing'}
+                        onClick={() => cloudBridgeStore.cancelRecordingUpload()}
+                        style={{ borderColor: 'var(--border-strong)' }}
+                        className="h-[26px] px-3 border font-semibold cursor-pointer flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        {t('cloud.upload.cancel')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => uploadInputRef.current?.click()}
+                        style={{ borderColor: 'var(--status-focus)', color: 'var(--status-focus)' }}
+                        className="h-[26px] px-3 border font-semibold cursor-pointer flex items-center gap-1.5 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        <CloudUpload className="w-3.5 h-3.5" />
+                        {t('cloud.upload.choose')}
+                      </button>
+                    )}
+                    {upload && <span className="font-mono text-[10px] truncate max-w-[320px]">{upload.fileName}</span>}
+                  </div>
+                  {upload && (
+                    <div className="space-y-1.5" aria-live="polite">
+                      {upload.phase === 'uploading' && (
+                        <progress
+                          value={upload.progressPct}
+                          max={100}
+                          aria-label={t('cloud.upload.title')}
+                          style={{ accentColor: 'var(--status-focus)' }}
+                          className="w-full h-1.5 block"
+                        />
+                      )}
+                      <p
+                        className="font-mono text-[10px] tabular-nums"
+                        style={{
+                          color:
+                            upload.phase === 'error'
+                              ? 'var(--status-critical)'
+                              : upload.phase === 'done'
+                                ? 'var(--status-nominal)'
+                                : 'var(--text-secondary)',
+                        }}
+                      >
+                        {upload.phase === 'error'
+                          ? t('cloud.upload.failed', { error: upload.error ?? '' })
+                          : upload.phase === 'uploading'
+                            ? t('cloud.upload.uploading', { pct: upload.progressPct })
+                            : t(`cloud.upload.${upload.phase}`)}
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 {/* Read-Only Safety Strip */}
@@ -1966,8 +2250,13 @@ export const CloudWorkspaceView: React.FC<CloudWorkspaceViewProps> = ({
                                       ? t('cloud.db.addTooltip')
                                       : t('cloud.db.noContentTooltip')
                                   }
-                                  onClick={() => {
+                                  onClick={async () => {
                                     if (!rawFile) return;
+                                    // The registry schema may belong to another version of this file.
+                                    const schema = await apiParseDatabaseSchema(
+                                      rawFile.fileName,
+                                      rawFile.contentBase64,
+                                    ).catch(() => null);
                                     databaseStore.upsertDatabaseEntry({
                                       id: makeCatalogDbId(rawFile.fileName),
                                       name: rawFile.fileName.replace(/\.[^/.]+$/, ''),
@@ -1978,7 +2267,7 @@ export const CloudWorkspaceView: React.FC<CloudWorkspaceViewProps> = ({
                                         rawFile.sizeBytes ??
                                         Math.round((rawFile.contentBase64.length * 3) / 4),
                                       uploadedAt: new Date().toISOString(),
-                                      schema: entry.schema,
+                                      schema,
                                     });
                                     onStatusMessage({
                                       kind: 'success',
