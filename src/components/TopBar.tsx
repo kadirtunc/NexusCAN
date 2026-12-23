@@ -51,6 +51,8 @@ import type { DeviceDescriptorDto } from '../types/hal';
 export interface StatusBanner {
   kind: 'info' | 'success' | 'error';
   message: string;
+  /** Optional one-click follow-up shown next to the message (e.g. trust an agent TLS fingerprint). */
+  action?: { label: string; onClick: () => void };
 }
 
 export interface BitrateProfile {

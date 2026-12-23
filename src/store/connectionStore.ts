@@ -7,6 +7,12 @@ import type {
   DriverProbeReportDto,
 } from '../types/hal';
 import { logUiDebugEvent } from './debugConsoleStore';
+import {
+  CLOUD_LOGIN_REQUIRED,
+  deleteRemoteToken,
+  getRemoteToken,
+  readCloudSession,
+} from './remoteTokens';
 
 const STORAGE_KEY = 'nexuscan:connectionProfiles:v2';
 
@@ -45,6 +51,12 @@ export interface SavedConnectionProfile {
   networkHost?: string | null;
   networkDeviceId?: string | null;
   networkAcceptAnyDevice?: boolean;
+  /** remote_direct: "host[:port]" with optional ws:// / wss:// prefix. Token lives in remoteTokens.ts, never here. */
+  remoteHost?: string | null;
+  remoteTlsFingerprint?: string | null;
+  /** remote_cloud: selected live room. */
+  cloudStreamId?: string | null;
+  cloudDeviceName?: string | null;
   bitrateProfileId: string;
   bitrate: number;
   enableFd: boolean;
@@ -291,6 +303,10 @@ export function resolveDeviceIdForProfile(profile: SavedConnectionProfile): stri
       const ch = profile.adapterChannel.trim();
       return ch.startsWith('cansub:') ? ch : `cansub:${ch}`;
     }
+    case 'remote_direct':
+      return `remote_direct:${profile.remoteHost?.trim() ?? ''}`;
+    case 'remote_cloud':
+      return `remote_cloud:${profile.cloudStreamId?.trim() ?? ''}`;
     case 'gs_usb': {
       const ch = profile.adapterChannel.trim() || '0';
       return ch.startsWith('gs_usb:') ? ch : `gs_usb:${ch}`;
@@ -309,8 +325,14 @@ export function buildChannelConfigForProfile(
 ): { deviceId: string; config: ChannelConfigDto } {
   const deviceId = resolveDeviceIdForProfile(profile);
   const enableFd = profile.driverFamily === 'slcan' ? false : profile.enableFd;
-  const listenOnly =
-    overrideListenOnly !== undefined ? overrideListenOnly : profile.listenOnly;
+  const remote = profile.driverFamily === 'remote_direct' || profile.driverFamily === 'remote_cloud';
+  // remote_direct: no local lock (TX gate = Arm, default disarmed; the real lock lives on the agent).
+  // remote_cloud never transmits, so it stays Listen-Only.
+  const listenOnly = remote
+    ? profile.driverFamily === 'remote_cloud'
+    : overrideListenOnly !== undefined
+      ? overrideListenOnly
+      : profile.listenOnly;
 
   const config: ChannelConfigDto = {
     busId: clampBusId(profile.busId),
@@ -319,7 +341,7 @@ export function buildChannelConfigForProfile(
     enableFd,
     listenOnly,
     requireHardwareListenOnly:
-      profile.driverFamily !== 'mock' && profile.requireHardwareListenOnly === true,
+      !remote && profile.driverFamily !== 'mock' && profile.requireHardwareListenOnly === true,
     mockFpsPreset: profile.driverFamily === 'mock' ? profile.mockFpsPreset : null,
     driverFamily: profile.driverFamily,
     serialPort:
@@ -339,6 +361,15 @@ export function buildChannelConfigForProfile(
     config.networkHost = profile.networkHost?.trim() || null;
     config.networkDeviceId = profile.networkDeviceId?.trim() || null;
     config.networkAcceptAnyDevice = profile.networkAcceptAnyDevice === true;
+  } else if (profile.driverFamily === 'remote_direct') {
+    config.networkHost = profile.remoteHost?.trim() || null;
+    config.remoteToken = getRemoteToken(profile.id);
+    config.remoteTlsFingerprint = profile.remoteTlsFingerprint?.trim() || null;
+  } else if (profile.driverFamily === 'remote_cloud') {
+    const session = readCloudSession();
+    if (!session) throw new Error(CLOUD_LOGIN_REQUIRED);
+    config.networkHost = session.baseUrl;
+    config.remoteToken = session.token;
   }
 
   return { deviceId, config };
@@ -483,6 +514,7 @@ export const connectionStore = {
   removeProfile(id: string): void {
     const target = currentState.profiles.find((p) => p.id === id);
     const nextProfiles = currentState.profiles.filter((p) => p.id !== id);
+    deleteRemoteToken(id);
     persistProfilesToStorage(nextProfiles);
     currentState = {
       ...currentState,

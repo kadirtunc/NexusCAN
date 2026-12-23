@@ -5,10 +5,12 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Copy,
   Cpu,
   ExternalLink,
   Laptop,
+  Network,
   Pencil,
   Plug,
   PlugZap,
@@ -58,6 +60,8 @@ import {
   syncAllBusDatabasesWithBackend,
 } from '../utils/busDatabaseSync';
 import { describeTxError, setBusTxArmed } from '../store/busTxControl';
+import { isRemoteDirectBus } from '../store/remoteBusMode';
+import { fingerprintTrustAction } from '../store/remoteTrust';
 import { logUiDebugEvent } from '../store/debugConsoleStore';
 import { telemetryStore, useTelemetryHeader } from '../store/telemetryStore';
 import { transmitStore } from '../store/transmitStore';
@@ -74,6 +78,15 @@ import type {
 } from '../types/hal';
 import { BusStateBadge } from './BusStateBadge';
 import { CansubFields } from './connection/CansubFields';
+import {
+  RemoteDirectFields,
+  isRemoteIncomplete,
+  remoteDirectFromProfile,
+  remoteListenOnly,
+  remoteProfileFields,
+} from './connection/RemoteDirectFields';
+import { RemoteCloudFields } from './connection/RemoteCloudFields';
+import { getRemoteToken, isRemoteFamily, setRemoteToken } from '../store/remoteTokens';
 import { EnforcementBadge } from './EnforcementBadge';
 import type { StatusBanner } from './TopBar';
 import { DatabaseBindingPicker } from './DatabaseBindingPicker';
@@ -99,8 +112,15 @@ const DRIVER_FAMILY_OPTIONS: readonly {
   { id: 'kvaser', labelKey: 'conn.driver.kvaser', shortTag: 'KVASER' },
   { id: 'vector_xl', labelKey: 'conn.driver.vector_xl', shortTag: 'VECTOR_XL' },
   { id: 'cansub', labelKey: 'conn.driver.cansub', shortTag: 'CANSUB' },
+  { id: 'remote_direct', labelKey: 'conn.driver.remote_direct', shortTag: 'REMOTE' },
+  { id: 'remote_cloud', labelKey: 'conn.driver.remote_cloud', shortTag: 'CLOUD' },
   { id: 'mock', labelKey: 'conn.driver.mock', shortTag: 'MOCK' },
 ];
+
+const REMOTE_PROFILE_ACTIONS = [
+  { family: 'remote_direct', labelKey: 'conn.btn.addRemoteDirect', Icon: Network },
+  { family: 'remote_cloud', labelKey: 'conn.btn.addRemoteCloud', Icon: Cloud },
+] as const;
 
 interface OsDriverRefData {
   sourceLocations: string[];
@@ -120,11 +140,26 @@ const CANSUB_OS_REF: OsDriverRefData = {
   ],
 };
 
+const REMOTE_OS_REF: OsDriverRefData = {
+  sourceLocations: ['Manually added profiles (host[:port] of a nexuscan agent, or a cloud live stream)'],
+  setupSteps: [
+    {
+      title: 'Remote nexuscan agent (read-only)',
+      description:
+        'No local driver needed. Run `nexuscan agent run` with a [web] token on the remote device and reach it over LAN/VPN.',
+      commandOrAction: null,
+      docUrl: null,
+    },
+  ],
+};
+
 const OS_DRIVER_REFERENCE: Record<
   DriverFamilyId,
   Record<'linux' | 'windows' | 'macos', OsDriverRefData>
 > = {
   cansub: { linux: CANSUB_OS_REF, windows: CANSUB_OS_REF, macos: CANSUB_OS_REF },
+  remote_direct: { linux: REMOTE_OS_REF, windows: REMOTE_OS_REF, macos: REMOTE_OS_REF },
+  remote_cloud: { linux: REMOTE_OS_REF, windows: REMOTE_OS_REF, macos: REMOTE_OS_REF },
   socketcan: {
     linux: {
       sourceLocations: [
@@ -862,6 +897,19 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
     }
   }, [selectedStoredProfile]);
 
+  // Remote agent token is a secret: lives in the token store, never in the profile/draft.
+  const [remoteToken, setRemoteTokenDraft] = useState<string>(() => getRemoteToken(draft.id) ?? '');
+  useEffect(() => {
+    setRemoteTokenDraft(getRemoteToken(draft.id) ?? '');
+  }, [draft.id]);
+  const isRemoteDraft = isRemoteFamily(draft.driverFamily);
+  const remoteDirectCfg = remoteDirectFromProfile(draft, remoteToken);
+  const remoteCloudSel = {
+    streamId: draft.cloudStreamId ?? null,
+    deviceName: draft.cloudDeviceName ?? null,
+  };
+  const remoteIncomplete = isRemoteIncomplete(draft.driverFamily, remoteDirectCfg, remoteCloudSel);
+
   const runDriverProbe = useCallback(
     async (silent = false): Promise<void> => {
       setProbing(true);
@@ -931,8 +979,9 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
   const hostEnv = connState.probeReport?.hostEnv;
   const currentHostOs = (connState.probeReport?.hostOs ?? 'linux').toLowerCase();
 
-  const handleSelectDriverFamily = (family: DriverFamilyId): void => {
-    setDraft((prev) => {
+  const handleSelectDriverFamily = (family: DriverFamilyId, newProfile?: SavedConnectionProfile): void => {
+    setDraft((currentDraft) => {
+      const prev = newProfile ?? currentDraft;
       let adapterChannel = prev.adapterChannel;
       let serialPort = prev.serialPort;
       let enableFd = prev.enableFd;
@@ -1029,6 +1078,19 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
         updated.networkAcceptAnyDevice = false;
         updated.dataBitrate = nearestCansubDataBitrate(updated.bitrate, updated.dataBitrate)
           ?? updated.dataBitrate;
+      }
+      if (isRemoteFamily(family)) {
+        updated.adapterChannel = '';
+        updated.enableFd = false;
+        updated.listenOnly = remoteListenOnly(family);
+        Object.assign(
+          updated,
+          remoteProfileFields(
+            family,
+            { host: '', tls: true, token: '', fingerprint: '' },
+            { streamId: null, deviceName: null },
+          ),
+        );
       }
       updated.deviceId = resolveDeviceIdForProfile(updated);
       return updated;
@@ -1374,6 +1436,8 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
       }
     }
 
+    if (remoteIncomplete) return null;
+
     const normalized: SavedConnectionProfile = {
       ...draft,
       name: draft.name.trim() || `Bus ${draft.busId + 1} (${draft.driverFamily})`,
@@ -1381,6 +1445,7 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
       adapterChannel: draft.adapterChannel.trim(),
       deviceId: resolveDeviceIdForProfile(draft),
     };
+    if (draft.driverFamily === 'remote_direct') setRemoteToken(normalized.id, remoteToken);
     connectionStore.upsertProfile(normalized);
     setDraft(normalized);
     setEditorOpen(false);
@@ -1445,12 +1510,11 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
         });
       }
     } catch (err) {
+      const errText = describeTxError(err);
       onStatusMessage({
         kind: 'error',
-        message: t('conn.status.connFailed', {
-          name: profile.name,
-          err: describeTxError(err),
-        }),
+        message: t('conn.status.connFailed', { name: profile.name, err: errText }),
+        action: fingerprintTrustAction(profile.id, errText),
       });
     } finally {
       setBusyProfileId(null);
@@ -1547,6 +1611,16 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
     );
     connectionStore.upsertProfile(fresh);
     setDraft(fresh);
+    setEditorOpen(true);
+  };
+
+  const handleCreateRemoteProfile = (family: typeof REMOTE_PROFILE_ACTIONS[number]['family']): void => {
+    const profile = createBlankProfile(findNextFreeBusId(connState.profiles));
+    handleSelectDriverFamily(family, {
+      ...profile,
+      name: t(family === 'remote_direct' ? 'conn.driver.remote_direct' : 'conn.driver.remote_cloud'),
+      notes: '',
+    });
     setEditorOpen(true);
   };
 
@@ -2284,6 +2358,17 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
                 <Plus className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
                 <span>{t('conn.btn.newProfile')}</span>
               </button>
+              {REMOTE_PROFILE_ACTIONS.map(({ family, labelKey, Icon }) => (
+                <button
+                  key={family}
+                  type="button"
+                  onClick={() => handleCreateRemoteProfile(family)}
+                  className="h-[28px] px-2.5 border border-strong bg-panel text-[var(--text-primary)] flex items-center gap-1.5 font-medium text-[12px] hover:border-[var(--text-secondary)] cursor-pointer"
+                >
+                  <Icon className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                  <span>{t(labelKey)}</span>
+                </button>
+              ))}
 
               <button
                 type="button"
@@ -2556,7 +2641,16 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
 
                         <td>
                           <div className="pcan-cell font-sans text-[12px]">
-                            {prof.listenOnly ? (
+                            {liveBus && isRemoteDirectBus(liveBus.deviceId) ? (
+                              <span className="inline-flex items-center gap-1.5">
+                                <span
+                                  className={`font-mono tabular-nums text-[11px] font-semibold ${liveBus.agentHwAllowTx === true ? 'text-nominal' : 'text-warn'}`}
+                                  title={t(liveBus.agentHwAllowTx === true ? 'conn.remote.mode.ackTip' : 'conn.remote.mode.listenOnlyTip')}
+                                >
+                                  {t(liveBus.txArmed ? 'shell.tx.mode.active' : liveBus.agentHwAllowTx === true ? 'conn.remote.hw.ack' : 'conn.remote.hw.listenOnly')}
+                                </span>
+                              </span>
+                            ) : prof.listenOnly ? (
                               <span className="text-nominal font-medium">
                                 {t('conn.row.listenOnly')}
                               </span>
@@ -2817,7 +2911,7 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
               </div>
             </div>
 
-            {/* Hardware Driver Family */}
+            {/* Connection Type */}
             <div>
               <label className="block text-[var(--text-secondary)] mb-1 font-medium">
                 {t('conn.editor.driverFamily')}
@@ -3388,6 +3482,33 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
               </div>
             )}
 
+            {draft.driverFamily === 'remote_direct' && (
+              <RemoteDirectFields
+                value={remoteDirectCfg}
+                onChange={(next) => {
+                  setRemoteTokenDraft(next.token);
+                  setDraft((p) => ({
+                    ...p,
+                    ...remoteProfileFields('remote_direct', next, remoteCloudSel),
+                  }));
+                }}
+              />
+            )}
+            {draft.driverFamily === 'remote_cloud' && (
+              <RemoteCloudFields
+                value={remoteCloudSel}
+                onChange={(next) =>
+                  setDraft((p) => ({
+                    ...p,
+                    ...remoteProfileFields('remote_cloud', remoteDirectCfg, next),
+                  }))
+                }
+              />
+            )}
+            {isRemoteDraft && (
+              <div className="text-[11px] text-[var(--text-muted)]">{t('conn.remote.readOnlyNote')}</div>
+            )}
+
             {draft.driverFamily === 'mock' && (
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
@@ -3455,6 +3576,7 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
             )}
 
             {/* CAN / CAN-FD Bit Timing */}
+            {!isRemoteDraft && (
             <div className="grid grid-cols-2 gap-2.5">
               <div>
                 <label className="block text-[var(--text-secondary)] mb-1 font-medium">
@@ -3524,8 +3646,9 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
                 </select>
               </div>
             </div>
+            )}
 
-            {draft.driverFamily !== 'slcan' && (
+            {draft.driverFamily !== 'slcan' && !isRemoteDraft && (
               <label className="flex items-center gap-2 cursor-pointer text-[12px]">
                 <input
                   type="checkbox"
@@ -3549,6 +3672,7 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
               }}
               className="p-2.5 border space-y-2 text-[12px]"
             >
+              {!isRemoteDraft && (
               <label className="flex items-center gap-2 cursor-pointer font-medium">
                 <input
                   type="checkbox"
@@ -3560,8 +3684,9 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
                 />
                 <span>{t('conn.editor.listenOnlySafe')}</span>
               </label>
+              )}
 
-              {draft.driverFamily !== 'mock' && (
+              {draft.driverFamily !== 'mock' && !isRemoteDraft && (
                 <label
                   className="flex items-center gap-2 cursor-pointer text-[var(--text-secondary)]"
                   title={t('sec.hwlo.requireTip')}
@@ -3781,7 +3906,8 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
                 borderColor: 'var(--border-strong)',
                 color: 'var(--text-primary)',
               }}
-              className="h-[30px] px-3.5 border flex items-center gap-1.5 text-[12px] font-medium hover:border-[var(--text-secondary)] cursor-pointer"
+              disabled={remoteIncomplete}
+              className="h-[30px] px-3.5 border flex items-center gap-1.5 text-[12px] font-medium hover:border-[var(--text-secondary)] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Save className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
               <span>{t('conn.editor.saveProfile')}</span>
@@ -3795,7 +3921,8 @@ export const ConnectionsView: React.FC<ConnectionsViewProps> = ({
                 borderColor: 'var(--status-nominal-border)',
                 color: 'var(--text-primary)',
               }}
-              className="h-[30px] px-3.5 border flex items-center gap-1.5 text-[12px] font-semibold hover:opacity-90 cursor-pointer"
+              disabled={remoteIncomplete}
+              className="h-[30px] px-3.5 border flex items-center gap-1.5 text-[12px] font-semibold hover:opacity-90 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Plug className="w-3.5 h-3.5 text-nominal" />
               <span>{t('conn.editor.saveAndConnect')}</span>

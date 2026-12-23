@@ -1329,6 +1329,19 @@ export const App: React.FC = () => {
           >
             {statusBanner ? statusBanner.message : t('shell.status.ready')}
           </span>
+          {statusBanner?.action && (
+            <button
+              type="button"
+              onClick={() => {
+                statusBanner.action?.onClick();
+                setStatusBanner(null);
+              }}
+              style={{ borderColor: 'var(--status-focus-border)', color: 'var(--status-focus)' }}
+              className="shrink-0 h-[18px] px-1.5 border text-[11px] cursor-pointer"
+            >
+              {statusBanner.action.label}
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-3 shrink-0 text-[var(--text-muted)] text-[11.5px]">

@@ -6,7 +6,9 @@ export type DriverFamilyId =
   | 'pcan'
   | 'kvaser'
   | 'gs_usb'
-  | 'vector_xl';
+  | 'vector_xl'
+  | 'remote_direct'
+  | 'remote_cloud';
 
 export interface AdapterCapabilitiesDto {
   supportsFd: boolean;
@@ -44,6 +46,10 @@ export interface ChannelConfigDto {
   networkDeviceId?: string | null;
   /** CANsub: chain-only TLS verification (no device identity check). */
   networkAcceptAnyDevice?: boolean;
+  /** remote_direct: agent web token; remote_cloud: cloud session bearer. SECRET: never persisted or logged. */
+  remoteToken?: string | null;
+  /** remote_direct: pinned SHA-256 of the agent TLS certificate ("AB:CD:..." or plain hex). */
+  remoteTlsFingerprint?: string | null;
 }
 
 export type BusStateKind = 'active' | 'warning' | 'passive' | 'busOff' | 'disconnected';
@@ -65,6 +71,10 @@ export interface BusHealthDto {
   listenOnlyEnforcement?: ListenOnlyEnforcementKind | null;
   /** Unix epoch ms of the backend connect (kept across Listen-Only/Active switches); `null` from older builds. */
   connectedAtMs?: number | null;
+  /** Remote agent hardware mode (`true` = ACK/normal controller); `null` on non-remote buses. Read-only. */
+  agentHwAllowTx?: boolean | null;
+  /** Remote agent permits clients to Arm software TX; `null` on non-remote buses. Read-only. */
+  agentSwAllowTx?: boolean | null;
 }
 
 export interface SerialPortInfoDto {

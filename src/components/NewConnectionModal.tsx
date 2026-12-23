@@ -31,6 +31,16 @@ import { useI18n, type TranslationKey } from '../i18n';
 import type { DeviceDescriptorDto, DriverFamilyId } from '../types/hal';
 import type { StatusBanner } from './TopBar';
 import { CansubFields, type CansubNetworkConfig } from './connection/CansubFields';
+import {
+  RemoteDirectFields,
+  isRemoteIncomplete,
+  remoteListenOnly,
+  remoteProfileFields,
+  type RemoteDirectConfig,
+} from './connection/RemoteDirectFields';
+import { RemoteCloudFields, type RemoteCloudSelection } from './connection/RemoteCloudFields';
+import { isRemoteFamily, setRemoteToken } from '../store/remoteTokens';
+import { fingerprintTrustAction } from '../store/remoteTrust';
 import { DatabaseBindingPicker } from './DatabaseBindingPicker';
 import { databaseStore } from '../store/databaseStore';
 import { ensureMockPresetDatabasesLoaded, syncAllBusDatabasesWithBackend } from '../utils/busDatabaseSync';
@@ -49,6 +59,8 @@ const DRIVER_OPTIONS: readonly { id: DriverFamilyId; labelKey: TranslationKey }[
   { id: 'kvaser', labelKey: 'conn.driver.kvaser' },
   { id: 'vector_xl', labelKey: 'conn.driver.vector_xl' },
   { id: 'cansub', labelKey: 'conn.driver.cansub' },
+  { id: 'remote_direct', labelKey: 'conn.driver.remote_direct' },
+  { id: 'remote_cloud', labelKey: 'conn.driver.remote_cloud' },
   { id: 'mock', labelKey: 'conn.driver.mock' },
 ];
 
@@ -201,7 +213,19 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
     deviceId: null,
     acceptAny: false,
   });
+  const [remoteDirect, setRemoteDirect] = useState<RemoteDirectConfig>({
+    host: '',
+    tls: true,
+    token: '',
+    fingerprint: '',
+  });
+  const [cloudSel, setCloudSel] = useState<RemoteCloudSelection>({
+    streamId: null,
+    deviceName: null,
+  });
   const [busy, setBusy] = useState<boolean>(false);
+  const isRemote = isRemoteFamily(driverFamily);
+  const remoteIncomplete = isRemoteIncomplete(driverFamily, remoteDirect, cloudSel);
 
   const handleFamilyChange = (fam: DriverFamilyId): void => {
     setDriverFamily(fam);
@@ -317,6 +341,14 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
       setName(first?.displayName ?? 'CANsub');
       setCansubNet({ host: null, deviceId: null, acceptAny: false });
       setEnableFd(true);
+    } else if (fam === 'remote_direct') {
+      setAdapterChannel('');
+      setName('Remote Agent');
+      setListenOnly(true);
+    } else if (fam === 'remote_cloud') {
+      setAdapterChannel('');
+      setName('Remote Agent (Cloud)');
+      setListenOnly(true);
     } else if (fam === 'mock') {
       const ch = pickNextUnusedChannel(
         'mock',
@@ -360,11 +392,12 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
       networkHost: driverFamily === 'cansub' ? cansubNet.host : null,
       networkDeviceId: driverFamily === 'cansub' ? cansubNet.deviceId : null,
       networkAcceptAnyDevice: driverFamily === 'cansub' ? cansubNet.acceptAny : false,
+      ...remoteProfileFields(driverFamily, remoteDirect, cloudSel),
       bitrateProfileId: enableFd ? 'fd_500k_2m' : 'can_500k',
       bitrate,
       enableFd: driverFamily === 'slcan' ? false : enableFd,
       dataBitrate,
-      listenOnly,
+      listenOnly: isRemote ? remoteListenOnly(driverFamily) : listenOnly,
       mockFpsPreset: driverFamily === 'mock' ? mockFpsPreset : null,
       autoConnectOnProjectLoad: false,
       notes: notes.trim(),
@@ -375,12 +408,13 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
   };
 
   const handleSaveOnly = async (): Promise<void> => {
-    if (cansubComboInvalid) return;
+    if (cansubComboInvalid || remoteIncomplete) return;
     let effectiveDbIds = [...databaseIds];
     if (driverFamily === 'mock' && effectiveDbIds.length === 0) {
       effectiveDbIds = await ensureMockPresetDatabasesLoaded();
     }
     const prof = buildProfile(effectiveDbIds);
+    if (driverFamily === 'remote_direct') setRemoteToken(prof.id, remoteDirect.token);
     connectionStore.upsertProfile(prof);
     void syncAllBusDatabasesWithBackend();
     onStatusMessage?.({
@@ -391,19 +425,22 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
   };
 
   const handleSaveAndConnect = async (): Promise<void> => {
-    if (cansubComboInvalid) return;
+    if (cansubComboInvalid || remoteIncomplete) return;
     setBusy(true);
+    let lastProfileId: string | null = null;
     try {
       let effectiveDbIds = [...databaseIds];
       if (driverFamily === 'mock' && effectiveDbIds.length === 0) {
         effectiveDbIds = await ensureMockPresetDatabasesLoaded();
       }
       const prof = buildProfile(effectiveDbIds);
+      lastProfileId = prof.id;
+      if (driverFamily === 'remote_direct') setRemoteToken(prof.id, remoteDirect.token);
       connectionStore.upsertProfile(prof);
       await syncAllBusDatabasesWithBackend();
       const { deviceId, config } = buildChannelConfigForProfile(prof);
       const health = await apiConnectBus(deviceId, config);
-      if (!prof.listenOnly) {
+      if (!prof.listenOnly && !isRemote) {
         const armed = await apiArmActiveBus(prof.busId, true);
         telemetryStore.upsertBusHealth(armed);
         onStatusMessage?.({
@@ -419,12 +456,11 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
       }
       onClose();
     } catch (err) {
+      const errText = describeTxError(err);
       onStatusMessage?.({
         kind: 'error',
-        message: t('conn.modal.connectFailed', {
-          bus: busId + 1,
-          err: describeTxError(err),
-        }),
+        message: t('conn.modal.connectFailed', { bus: busId + 1, err: errText }),
+        action: lastProfileId ? fingerprintTrustAction(lastProfileId, errText) : undefined,
       });
     } finally {
       setBusy(false);
@@ -571,6 +607,7 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
               </select>
             </div>
 
+            {!isRemote && (
             <div>
               <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
                 {driverFamily === 'slcan'
@@ -823,7 +860,18 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                 </div>
               )}
             </div>
+            )}
           </div>
+
+          {driverFamily === 'remote_direct' && (
+            <RemoteDirectFields value={remoteDirect} onChange={setRemoteDirect} />
+          )}
+          {driverFamily === 'remote_cloud' && (
+            <RemoteCloudFields value={cloudSel} onChange={setCloudSel} />
+          )}
+          {isRemote && (
+            <div className="text-[11px] text-[var(--text-muted)]">{t('conn.remote.readOnlyNote')}</div>
+          )}
 
           {driverFamily === 'cansub' && (
             <CansubFields
@@ -838,6 +886,7 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
           )}
 
           {/* Row 3: Bitrate & CAN-FD settings */}
+          {!isRemote && (
           <div className="grid grid-cols-2 gap-2.5">
             <div>
               <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
@@ -902,8 +951,11 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
             </div>
           </div>
 
+          )}
+
           {/* Row 4: Mock Pacing & Bus Mode (Listen-Only vs Active) */}
           <div className="grid grid-cols-2 gap-2.5">
+            {!isRemote && (
             <div>
               <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
                 {t('conn.modal.safetyMode')}
@@ -939,8 +991,9 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
                 </button>
               </div>
             </div>
+            )}
 
-            <div>
+            <div className={isRemote ? 'col-span-2' : ''}>
               <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
                 {driverFamily === 'mock' ? t('conn.modal.mockPacing') : t('conn.modal.notes')}
               </label>
@@ -1016,7 +1069,7 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={busy || cansubComboInvalid}
+              disabled={busy || cansubComboInvalid || remoteIncomplete}
               onClick={handleSaveOnly}
               style={{
                 backgroundColor: 'var(--bg-panel)',
@@ -1031,7 +1084,7 @@ export const NewConnectionModal: React.FC<NewConnectionModalProps> = ({
 
             <button
               type="button"
-              disabled={busy || cansubComboInvalid}
+              disabled={busy || cansubComboInvalid || remoteIncomplete}
               onClick={() => void handleSaveAndConnect()}
               style={{
                 backgroundColor: 'var(--status-nominal-bg)',

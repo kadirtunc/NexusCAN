@@ -6,6 +6,7 @@ import { EnforcementBadge } from './EnforcementBadge';
 import { databaseStore } from '../store/databaseStore';
 import { useTelemetryHeader } from '../store/telemetryStore';
 import type { BusHealthDto } from '../types/hal';
+import { isRemoteDirectBus, remoteArmBlock } from '../store/remoteBusMode';
 
 type AggregateKind = 'noBus' | 'passive' | 'active' | 'locked';
 
@@ -134,8 +135,15 @@ export const TxModeControl: React.FC = () => {
   const busLabel = (b: BusHealthDto): string =>
     t('shell.tx.busLine', { bus: b.busId + 1, channel: b.channelName });
 
+  const armBlock = (b: BusHealthDto): 'hw' | 'sw' | null =>
+    isRemoteDirectBus(b.deviceId) ? remoteArmBlock(b.agentHwAllowTx, b.agentSwAllowTx) : null;
+
   const modeBadge = (b: BusHealthDto): { text: string; cls: string } =>
-    b.txArmed
+    isRemoteDirectBus(b.deviceId)
+      ? b.agentHwAllowTx === true
+        ? { text: t('conn.remote.hw.ack'), cls: 'text-nominal border-[var(--status-nominal-border)]' }
+        : { text: t('conn.remote.hw.listenOnly'), cls: 'text-warn border-[var(--status-warn-border)]' }
+      : b.txArmed
       ? { text: t('shell.tx.mode.active'), cls: 'bg-warn text-on-accent border-warn' }
       : b.listenOnly
         ? { text: t('shell.tx.mode.listenOnly'), cls: 'text-nominal border-[var(--status-nominal-border)]' }
@@ -251,8 +259,16 @@ export const TxModeControl: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => setConfirmBus(b.busId)}
-                            disabled={latched}
-                            title={latched ? t('sec.tx.clearLatchFirst') : undefined}
+                            disabled={latched || armBlock(b) !== null}
+                            title={
+                              latched
+                                ? t('sec.tx.clearLatchFirst')
+                                : armBlock(b) === 'hw'
+                                  ? t('conn.remote.armNeedsHw')
+                                  : armBlock(b) === 'sw'
+                                    ? t('conn.remote.armNeedsSw')
+                                    : undefined
+                            }
                             className="h-[24px] px-2 border border-warn text-warn text-[11px] font-bold cursor-pointer rounded-[3px] disabled:cursor-not-allowed disabled:opacity-40"
                           >
                             {t('shell.tx.arm')}
@@ -266,6 +282,17 @@ export const TxModeControl: React.FC = () => {
                       >
                         {badge.text}
                       </span>
+                      {isRemoteDirectBus(b.deviceId) && (
+                        <span
+                          className={`px-1.5 border text-[10.5px] font-bold font-mono tabular-nums whitespace-nowrap shrink-0 ${
+                            b.txArmed
+                              ? 'bg-warn text-on-accent border-warn'
+                              : 'text-primary border-strong'
+                          }`}
+                        >
+                          {t(b.txArmed ? 'conn.remote.sw.active' : 'conn.remote.sw.disarmed')}
+                        </span>
+                      )}
                       <EnforcementBadge kind={b.listenOnlyEnforcement ?? null} />
                       <span className="font-mono tabular-nums text-[10.5px] text-[var(--text-secondary)] ml-auto whitespace-nowrap">
                         {b.busState}
