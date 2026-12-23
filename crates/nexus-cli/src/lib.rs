@@ -38,8 +38,9 @@ pub use cli::{
 };
 pub use config::{
     append_token_query_param, derive_ws_bridge_url, detect_host_os_label, detect_system_hostname,
-    parse_agent_toml_str, resolve_hal_device_id, AgentSectionToml, AgentTomlFile, CanSectionToml,
-    CloudSectionToml, ConfigError, EffectiveAgentConfig, WebSectionToml,
+    parse_agent_toml_str, resolve_hal_device_id, web_bind_is_loopback, AgentSectionToml,
+    AgentTomlFile, CanSectionToml, CloudSectionToml, ConfigError, EffectiveAgentConfig,
+    WebSectionToml, WebToken, MIN_WEB_TOKEN_LEN, WEB_TOKEN_ENV,
 };
 pub use http_client::{
     http_get_authenticated, http_get_plain, http_get_plain_with_content_type,
@@ -47,8 +48,10 @@ pub use http_client::{
 };
 pub use runner::{run_agent_until_signal, spawn_agent_runtime, RunnerError, RunningAgentHandle};
 pub use web_status::{
-    build_status_router, spawn_web_status_server, AgentLiveSnapshotDto, AgentStatusDto,
-    SharedAgentState, SignalMetaBriefDto, EDGE_HMI_INDEX_HTML,
+    build_status_router, default_web_tls_dir, load_or_create_web_tls, sha256_fingerprint,
+    spawn_web_status_server, AgentLiveSnapshotDto, AgentStatusDto, SharedAgentState,
+    SignalMetaBriefDto, WebRoutes, WebServerOptions, WebTlsMaterial, EDGE_HMI_INDEX_HTML,
+    MAX_LIVE_CLIENTS,
 };
 pub use ws_bridge::{
     coalesce_and_convert_snapshot, run_ws_bridge_supervisor, LoadedEdgeDatabase, WsBridgeError,
@@ -146,7 +149,6 @@ bind = "127.0.0.1:9090"
         assert_eq!(eff.hostname, "rpi-dyno-01");
         assert_eq!(eff.explicit_device_id(), Some("dev-rpi-01"));
         assert!(eff.listen_only);
-        assert!(!eff.forced_listen_only_override);
         assert!(eff.auto_sync_dbc);
         assert_eq!(
             eff.dbc_path.as_deref(),
@@ -192,7 +194,7 @@ token = "nxc_tok_minimal_valid_token_99"
         assert!(eff_min.auto_sync_dbc);
         assert!(!eff_min.web_enabled);
         assert_eq!(eff_min.web_bind, "127.0.0.1:8080");
-        assert!(eff_min.listen_only);
+        assert!(!eff_min.listen_only, "agent default is ACK mode");
         assert_eq!(eff_min.explicit_device_id(), None);
     }
 
@@ -397,50 +399,51 @@ BO_ NOT_AN_ID BrokenMsg: 8 ECU1
     }
 
     #[test]
-    fn hard_listen_only_safety_enforcement_cannot_be_overridden() {
-        let unsafe_toml = parse_agent_toml_str(
-            r#"
-[agent]
-listen_only = false
-
-[cloud]
-url = "http://localhost:3000"
-project_id = "proj-safety"
-token = "nxc_tok_safety_test_1234567890"
-
-[can]
-interface = "mock0"
-listen_only = false
-"#,
-        )
-        .expect("parse TOML with listen_only = false");
-
-        let CliCommand::AgentRun(unsafe_cli) =
-            parse_cli_args(["agent", "run", "--listen-only=false"])
-                .expect("parse --listen-only=false")
-        else {
-            panic!("expected AgentRun");
+    fn listen_only_false_is_honoured_from_every_source() {
+        let resolve = |toml: &str, argv: &[&str]| {
+            let t = parse_agent_toml_str(&format!("{MIN_TOML}\n{toml}")).expect("toml");
+            let CliCommand::AgentRun(a) = parse_cli_args(argv.iter().copied()).expect("cli") else {
+                panic!("expected AgentRun");
+            };
+            EffectiveAgentConfig::resolve(Some(t), &a)
         };
-        assert_eq!(unsafe_cli.listen_only, Some(false));
+        let lo = |toml: &str, argv: &[&str]| {
+            let eff = resolve(toml, argv).expect("resolve");
+            assert_eq!(eff.to_channel_config_dto().listen_only, eff.listen_only);
+            eff.listen_only
+        };
+        let run = ["agent", "run", "--iface", "mock0"];
+        let run_off = ["agent", "run", "--iface", "mock0", "--listen-only=false"];
+        let run_on = ["agent", "run", "--iface", "mock0", "--listen-only"];
 
-        let eff = EffectiveAgentConfig::resolve(Some(unsafe_toml), &unsafe_cli)
-            .expect("resolve config enforcing listen_only");
-        assert!(
-            eff.listen_only,
-            "EffectiveAgentConfig.listen_only MUST always be forced to true"
-        );
-        assert!(
-            eff.forced_listen_only_override,
-            "forced_listen_only_override must record attempted active TX configuration"
-        );
+        // Default: ACK mode (headless agent exception, CLAUDE.md §3.4).
+        assert!(!lo("", &run));
+        // require_hw_listen_only alone makes the default Listen-Only.
+        assert!(lo("[can]\nrequire_hw_listen_only = true\n", &run));
+        // Each source alone.
+        assert!(!lo("[agent]\nlisten_only = false\n", &run));
+        assert!(!lo("[can]\nlisten_only = false\n", &run));
+        assert!(!lo("", &run_off));
+        // Precedence CLI > [can] > [agent].
+        assert!(lo(
+            "[agent]\nlisten_only = false\n[can]\nlisten_only = true\n",
+            &run
+        ));
+        assert!(!lo(
+            "[agent]\nlisten_only = true\n[can]\nlisten_only = false\n",
+            &run
+        ));
+        assert!(lo("[can]\nlisten_only = false\n", &run_on));
+        assert!(!lo("[can]\nlisten_only = true\n", &run_off));
 
-        let ch_dto = eff.to_channel_config_dto();
-        assert_eq!(ch_dto.bus_id, 0);
-        assert!(
-            ch_dto.listen_only,
-            "ChannelConfigDto.listen_only MUST always be true"
-        );
-        assert_eq!(ch_dto.mock_fps_preset, Some(500));
+        // require_hw_listen_only + ACK mode is contradictory.
+        let err = resolve("[can]\nrequire_hw_listen_only = true\n", &run_off).unwrap_err();
+        assert!(matches!(err, ConfigError::Contradictory(_)), "{err}");
+        assert!(resolve(
+            "[agent]\nlisten_only = false\nrequire_hw_listen_only = true\n",
+            &run
+        )
+        .is_err());
     }
 
     const MIN_TOML: &str = r#"
@@ -533,8 +536,8 @@ token = "nxc_tok_hwlo_test_1234567890"
         );
         assert!(!eff.require_hw_listen_only);
 
-        // Listen-Only itself stays forced on regardless.
-        assert!(eff.to_channel_config_dto().listen_only);
+        // Without require_hw_listen_only the default is ACK mode.
+        assert!(!eff.to_channel_config_dto().listen_only);
     }
 
     #[test]
@@ -1426,7 +1429,7 @@ token = "nxc_tok_hwlo_test_1234567890"
         assert_eq!(code, 200);
         let live: AgentLiveSnapshotDto = serde_json::from_slice(&body).unwrap();
         assert!(!live.status.cloud_connected);
-        assert!(live.status.listen_only);
+        assert!(!live.status.listen_only, "agent default is ACK mode");
         assert!(!live.status.tx_armed);
         assert!(
             !live.frames.is_empty(),

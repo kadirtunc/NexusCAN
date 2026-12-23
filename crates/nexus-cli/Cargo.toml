@@ -39,6 +39,8 @@ ring = { workspace = true }
 [dev-dependencies]
 # In-process device emulator + `Device::connect_with_root` for the selftest integration test.
 cansub-rs = { workspace = true, features = ["blocking", "sim"] }
+# Sync WebSocket client for the `/ws/live` integration tests.
+tungstenite = { workspace = true }
 
 [lints]
 workspace = true

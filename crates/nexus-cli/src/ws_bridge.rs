@@ -101,10 +101,10 @@ struct OutboundSchemaUpdateEnvelope<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct OutboundTelemetrySnapshotEnvelope<'a> {
+pub(crate) struct OutboundTelemetrySnapshotEnvelope<'a> {
     #[serde(rename = "type")]
-    msg_type: &'static str,
-    snapshot: &'a BridgeTelemetryFrame,
+    pub(crate) msg_type: &'static str,
+    pub(crate) snapshot: &'a BridgeTelemetryFrame,
 }
 
 #[derive(Serialize)]
@@ -561,7 +561,7 @@ pub fn coalesce_and_convert_snapshot(
                 is_extended: newest.is_extended,
                 is_fd: newest.is_fd,
                 is_brs: newest.is_brs,
-                is_tx: false, // Read-Only Listen-Only invariant
+                is_tx: newest.is_tx,
                 has_hw_timestamp: newest.has_hw_timestamp,
                 dlc: newest.dlc.min(64),
                 raw_bytes: newest.raw_bytes.clone(),
@@ -586,10 +586,10 @@ pub fn coalesce_and_convert_snapshot(
         seq: snap.seq,
         timestamp_us: snap.timestamp_us,
         fps_rx: sanitize_nonneg_f64(snap.fps_rx),
-        fps_tx: 0.0,
+        fps_tx: sanitize_nonneg_f64(snap.fps_tx),
         estimated_bus_load_pct: sanitize_nonneg_f64(snap.estimated_bus_load_pct).min(100.0),
         total_frames_rx: snap.total_frames_rx,
-        total_frames_tx: 0,
+        total_frames_tx: snap.total_frames_tx,
         dropped_frames: snap.dropped_frames,
         active_ids_count: coalesced_frames.len() as u32,
         decoded_signals_count: total_decoded_signals,
@@ -602,19 +602,16 @@ pub fn coalesce_and_convert_snapshot(
     }
 }
 
+/// Reports the real arm state: only a direct `/ws/live` client of an `allow_remote_tx` agent can
+/// arm (remote-tx-v1); the cloud path never accepts TX / arm commands.
 fn convert_bus_health(b: &BusHealthDto) -> BusHealthWireDto {
-    assert!(
-        b.listen_only && !b.tx_armed,
-        "SAFETY INVARIANT VIOLATION: headless agent bus {} must always have listen_only=true and tx_armed=false",
-        b.bus_id
-    );
     BusHealthWireDto {
         bus_id: b.bus_id,
         device_id: b.device_id.clone(),
         channel_name: b.channel_name.clone(),
         connected: b.connected,
-        listen_only: true,
-        tx_armed: false,
+        listen_only: b.listen_only,
+        tx_armed: b.tx_armed,
         bus_state: map_bus_state(&b.bus_state),
         tx_error_count: b.tx_error_count,
         rx_error_count: b.rx_error_count,
@@ -648,7 +645,7 @@ fn convert_single_frame_telemetry(f: &FrameTelemetryDto) -> FrameTelemetryWireDt
         is_extended: f.is_extended,
         is_fd: f.is_fd,
         is_brs: f.is_brs,
-        is_tx: false,
+        is_tx: f.is_tx,
         has_hw_timestamp: f.has_hw_timestamp,
         dlc: f.dlc.min(64),
         raw_bytes: f.raw_bytes.clone(),
@@ -796,7 +793,7 @@ fn sanitize_nonneg_f64(v: f64) -> f64 {
     }
 }
 
-fn unix_now_ms() -> u64 {
+pub(crate) fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
@@ -830,8 +827,11 @@ pub async fn run_ws_bridge_supervisor(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> WsSupervisorOutcome {
     let mut backoff = ExponentialBackoff::new(DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS);
+    let Some(bearer_header) = config.token.as_ref().map(|t| t.bearer_header_value()) else {
+        // Cloud bridge disabled (web-only agent): nothing to supervise.
+        return WsSupervisorOutcome::Shutdown;
+    };
     let connect_url = config.authenticated_ws_url();
-    let bearer_header = config.token.bearer_header_value();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -1141,7 +1141,15 @@ async fn handle_inbound_text_frame(
         Ok(InboundCloudMessage::BridgeError { code, message }) => {
             eprintln!("[WARN] Cloud bridge error [{code}]: {message}");
         }
-        Err(CloudProtocolError::ForbiddenRemoteActuationCommand(cmd)) => {
+        Err(err) => reject_inbound_cloud_error(err, shared_state),
+    }
+    Ok(())
+}
+
+/// Counts forbidden actuation commands (incl. `SET_BUS_MODE`) in `security_violations_rejected`.
+fn reject_inbound_cloud_error(err: CloudProtocolError, shared_state: &SharedAgentState) {
+    match err {
+        CloudProtocolError::ForbiddenRemoteActuationCommand(cmd) => {
             shared_state.write_metrics(|m| {
                 m.security_violations_rejected = m.security_violations_rejected.saturating_add(1);
             });
@@ -1149,16 +1157,43 @@ async fn handle_inbound_text_frame(
                 "[SECURITY] Blocked forbidden remote actuation command '{cmd}' — Read-Only Listen-Only invariant enforced!"
             );
         }
-        Err(other_err) => {
+        other_err => {
             eprintln!("[WARN] Ignored unrecognized/malformed cloud frame: {other_err}");
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod wp10_url_tests {
     use super::*;
+
+    #[test]
+    fn cloud_set_bus_mode_is_rejected_and_counted() {
+        let argv = ["agent", "run", "--iface", "mock0", "--web", "127.0.0.1:0"];
+        let crate::cli::CliCommand::AgentRun(args) = crate::cli::parse_cli_args(argv).unwrap()
+        else {
+            panic!("expected AgentRun");
+        };
+        let cfg = crate::config::EffectiveAgentConfig::resolve(None, &args).unwrap();
+        let state = SharedAgentState::new(&cfg, None, None);
+        for raw in [
+            r#"{"type":"SET_BUS_MODE","listenOnly":false}"#,
+            r#"{"type":"set_bus_mode","listenOnly":true}"#,
+            r#"{"type":"SET_BUS_MODE","listenOnly":false,"armTx":true}"#,
+            r#"{"type":"TX_FRAME","seq":1,"arbId":256,"isExtended":false,"isFd":false,"isBrs":false,"data":[1]}"#,
+            r#"{"type":"PANIC_STOP"}"#,
+        ] {
+            let err = parse_inbound_cloud_message(raw).expect_err("must not parse");
+            assert!(
+                matches!(err, CloudProtocolError::ForbiddenRemoteActuationCommand(_)),
+                "{err:?}"
+            );
+            reject_inbound_cloud_error(err, &state);
+        }
+        let st = state.snapshot();
+        assert_eq!(st.security_violations_rejected, 5);
+        assert!(!st.listen_only && !st.tx_armed);
+    }
 
     #[test]
     fn ws_endpoint_is_loopback_only_and_errors_never_contain_the_token() {

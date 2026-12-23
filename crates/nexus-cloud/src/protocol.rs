@@ -20,6 +20,10 @@ const FORBIDDEN_CLOUD_ACTUATION_TYPES: &[&str] = &[
     "ARM_ACTIVE_BUS",
     "CMD_ARM_ACTIVE_BUS",
     "UNLOCK_TX",
+    // Listen-Only <-> ACK switch / remote TX: direct `/ws/live` only, never from the cloud.
+    "SET_BUS_MODE",
+    "TX_FRAME",
+    "PANIC_STOP",
 ];
 
 #[derive(Debug, Error)]

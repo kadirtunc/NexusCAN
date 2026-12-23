@@ -56,15 +56,26 @@ impl HelpTopic {
                  \x20 -h, --help   Print help information\n"
             }
             Self::AgentRun => {
-                "Start the Listen-Only CAN/CAN-FD to NexusCANCloud telemetry bridge\n\
+                "Start the CAN/CAN-FD telemetry agent (ACK mode, remote TX locked by default)\n\
                  \n\
-                 SAFETY INVARIANT:\n\
-                 \x20 Hardware channels ALWAYS open with listen_only = true and tx_armed = false.\n\
-                 \x20 Remote CAN TX and bus-arming commands are blocked at compile time and runtime.\n\
+                 AGENT CONFIGURATION (hardware mode and remote Arm permission):\n\
+                 \x20 SocketCAN attaches to an already-up interface and uses the existing link settings.\n\
+                 \x20 --hw-allow-tx=false locks agent TX. Use --require-hw-listen-only to require an\n\
+                 \x20 already-silent SocketCAN controller.\n\
+                 \x20 --allow-remote-tx  a direct /ws/live client may arm TX (default false; dead-man disarm on\n\
+                 \x20                disconnect, Panic Stop always works). The cloud can never TX.\n\
+                 \n\
+                 \x20 Software TX starts disarmed. An authorized desktop can Arm and Disarm TX\n\
+                 \x20 while the controller stays in ACK mode. Hardware Listen-Only forbids remote TX.\n\
                  \n\
                  USAGE:\n\
                  \x20 nexuscan agent run [FLAGS]\n\
-                 \x20 nexuscan agent run --config /etc/nexuscan/agent.toml --listen-only\n\
+                 \x20 nexuscan agent run --config /etc/nexuscan/agent.toml --hw-allow-tx --allow-remote-tx\n\
+                 \x20 NEXUSCAN_WEB_TOKEN=<32+ chars> nexuscan agent run --iface can1 --no-fd --web 0.0.0.0:8080\n\
+                 \n\
+                 CLOUD IS OPTIONAL:\n\
+                 \x20 Without --cloud/--token the agent runs web-only: the desktop app connects directly to\n\
+                 \x20 wss://<ip>:<port>/ws/live (Bearer token + pinned TLS fingerprint, 60 Hz snapshots).\n\
                  \n\
                  FLAGS:\n\
                  \x20 -c, --config <path>          Path to agent.toml configuration file\n\
@@ -83,12 +94,24 @@ impl HelpTopic {
                  \x20     --dbc <path>             Optional local .dbc or .kcd signal database file\n\
                  \x20     --auto-sync-dbc [bool]   Auto-download active project DBC from Cloud (default: true)\n\
                  \x20     --web <ip:port>          Enable local read-only HTTP /api/status server (e.g. 127.0.0.1:8080)\n\
+                 \x20     --ws-bind <ip:port>      Serve /ws/live (desktop) on its own listener; --web then serves\n\
+                 \x20                              only the browser web UI + /api/*. Default: same as --web\n\
                  \x20     --no-web                 Disable local HTTP status server\n\
-                 \x20     --listen-only [bool]     Passive bus observation flag (enforced true unconditionally)\n\
+                 \x20     --web-token <token>      Bearer token (>= 32 chars) for /ws/live, /api/live, /api/status;\n\
+                 \x20                              required on non-loopback binds (env NEXUSCAN_WEB_TOKEN)\n\
+                 \x20     --tls [bool]             Serve HTTPS/WSS with a self-signed cert (default: true on\n\
+                 \x20                              non-loopback binds); prints the SHA-256 fingerprint to pin\n\
+                 \x20     --allow-plaintext        Allow a non-loopback bind without TLS (trusted VPN/LAN only)\n\
+                 \x20     --hw-allow-tx [bool]     ACK mode; false = hardware Listen-Only. Default: true\n\
+                 \x20                              (false when --require-hw-listen-only is set)\n\
+                 \x20     --sw-allow-tx [bool]     Fallback for --allow-remote-tx\n\
+                 \x20     --listen-only [bool]     Legacy alias of --hw-allow-tx=<!bool>\n\
                  \x20     --require-hw-listen-only [bool]\n\
-                 \x20                              Fail-closed: refuse to start if the CAN controller cannot be put\n\
-                 \x20                              into hardware listen-only mode (no software-only fallback;\n\
+                 \x20                              Fail-closed: require hardware listen-only. On SocketCAN\n\
+                 \x20                              the controller must already be in that mode (no software fallback;\n\
                  \x20                              exits with EX_CONFIG 78, no retry). Default: false\n\
+                 \x20     --allow-remote-tx [bool] Let one authenticated /ws/live client arm TX; requires\n\
+                 \x20                              --hw-allow-tx. Takes precedence over --sw-allow-tx. Default: false\n\
                  \x20 -h, --help                   Print help information\n"
             }
             Self::Dbc => {
@@ -161,9 +184,23 @@ pub struct AgentRunArgs {
     pub auto_sync_dbc: Option<bool>,
     pub web_bind: Option<String>,
     pub web_disabled: bool,
+    /// `--ws-bind <ip:port>`: separate listener for `/ws/live` (absent = same as `web_bind`).
+    pub ws_bind: Option<String>,
     pub listen_only: Option<bool>,
     /// `--require-hw-listen-only [bool]` (fail-closed hardware Listen-Only, WP-5).
     pub require_hw_listen_only: Option<bool>,
+    /// `--allow-remote-tx [bool]` (remote-tx-v1 §0.1).
+    pub allow_remote_tx: Option<bool>,
+    /// `--hw-allow-tx [bool]` (remote-agent-hw-mode-v1 §0): `listen_only = !hw_allow_tx`.
+    pub hw_allow_tx: Option<bool>,
+    /// `--sw-allow-tx [bool]`: fallback for `allow_remote_tx`.
+    pub sw_allow_tx: Option<bool>,
+    /// `--web-token <t>` (redacted in `Debug`).
+    pub web_token: Option<crate::config::WebToken>,
+    /// `--tls [bool]` for the agent web server.
+    pub web_tls: Option<bool>,
+    /// `--allow-plaintext`: permit non-loopback web bind without TLS.
+    pub allow_plaintext: bool,
 }
 
 // One-shot parse result, built once per process: the size gap between variants is irrelevant.
@@ -425,6 +462,18 @@ fn parse_agent_run_flags(tokens: &[String]) -> Result<CliCommand, CliError> {
                 let b = take_dual_form_bool(flag_name, inline_val, tokens, &mut idx)?;
                 out.require_hw_listen_only = Some(b);
             }
+            "--allow-remote-tx" => {
+                let b = take_dual_form_bool(flag_name, inline_val, tokens, &mut idx)?;
+                out.allow_remote_tx = Some(b);
+            }
+            "--hw-allow-tx" => {
+                let b = take_dual_form_bool(flag_name, inline_val, tokens, &mut idx)?;
+                out.hw_allow_tx = Some(b);
+            }
+            "--sw-allow-tx" => {
+                let b = take_dual_form_bool(flag_name, inline_val, tokens, &mut idx)?;
+                out.sw_allow_tx = Some(b);
+            }
             "--auto-sync-dbc" => {
                 let b = take_dual_form_bool(flag_name, inline_val, tokens, &mut idx)?;
                 out.auto_sync_dbc = Some(b);
@@ -447,6 +496,29 @@ fn parse_agent_run_flags(tokens: &[String]) -> Result<CliCommand, CliError> {
                 let val = take_required_value(flag_name, inline_val, tokens, &mut idx)?;
                 out.web_bind = Some(val);
                 out.web_disabled = false;
+            }
+            "--ws-bind" => {
+                out.ws_bind = Some(take_required_value(
+                    flag_name, inline_val, tokens, &mut idx,
+                )?);
+            }
+            "--web-token" => {
+                let val = take_required_value(flag_name, inline_val, tokens, &mut idx)?;
+                out.web_token = Some(crate::config::WebToken::new(val));
+            }
+            "--tls" => {
+                let b = take_dual_form_bool(flag_name, inline_val, tokens, &mut idx)?;
+                out.web_tls = Some(b);
+            }
+            "--allow-plaintext" => {
+                if let Some(v) = inline_val {
+                    return Err(CliError::InvalidFlagValue {
+                        flag: flag_name.to_string(),
+                        value: v.to_string(),
+                        expected: "no value",
+                    });
+                }
+                out.allow_plaintext = true;
             }
             "--no-web" => {
                 if let Some(v) = inline_val {

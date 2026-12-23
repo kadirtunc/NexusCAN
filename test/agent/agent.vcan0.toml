@@ -7,6 +7,8 @@
 # Çalıştırma komutu:
 #   ./target/release/nexuscan agent run --config test/agent/agent.vcan0.toml
 
+# Not: Ajanın varsayılanı ACK modudur; bu dosya `listen_only = true` ile Pasif Dinleme seçer.
+
 [agent]
 name = "NexusCAN HIL Edge Node (vcan0)"
 hostname = "hil-rig-vcan0"

@@ -4,25 +4,40 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State};
+use axum::extract::connect_info::Connected;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use nexus_cloud::{BridgeTargetHz, BridgeTelemetryFrame, BusHealthWireDto, FrameTelemetryWireDto};
+use nexus_hal::TelemetrySnapshotDto;
 use nexus_netdb::DatabaseSchemaDto;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::TlsAcceptor;
 
 use crate::cli::CLI_VERSION;
-use crate::config::EffectiveAgentConfig;
+use crate::config::{EffectiveAgentConfig, WebToken};
+use crate::runner::{BusModeControl, BusModeReply, RemoteTxFrame};
+use crate::ws_bridge::{
+    coalesce_and_convert_snapshot, unix_now_ms, ChronoAccumulator,
+    OutboundTelemetrySnapshotEnvelope,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,14 +79,30 @@ pub struct SharedAgentState {
     bitrate: u32,
     enable_fd: bool,
     data_bitrate: u32,
+    /// Fixed by the agent configuration (remote-agent-hw-mode-v1: no runtime change).
+    listen_only: bool,
+    /// Set only by `BusModeControl` (remote-tx-v1).
+    tx_armed: AtomicBool,
+    allow_remote_tx: bool,
+    live_client_slots: AtomicUsize,
     message_names: BTreeMap<String, String>,
     signal_catalog: BTreeMap<u32, SignalMetaBriefDto>,
     metrics: RwLock<MutableRuntimeMetrics>,
+    tls_fingerprint: OnceLock<String>,
 }
 
 impl SharedAgentState {
     pub fn new(
         config: &EffectiveAgentConfig,
+        active_db_name: Option<String>,
+        schema_opt: Option<&DatabaseSchemaDto>,
+    ) -> Self {
+        Self::with_hardware_mode(config, None, active_db_name, schema_opt)
+    }
+
+    pub(crate) fn with_hardware_mode(
+        config: &EffectiveAgentConfig,
+        hardware_listen_only: Option<bool>,
         active_db_name: Option<String>,
         schema_opt: Option<&DatabaseSchemaDto>,
     ) -> Self {
@@ -107,10 +138,58 @@ impl SharedAgentState {
             bitrate: config.bitrate,
             enable_fd: config.enable_fd,
             data_bitrate: config.data_bitrate,
+            listen_only: hardware_listen_only.unwrap_or(config.listen_only),
+            tx_armed: AtomicBool::new(false),
+            allow_remote_tx: config.allow_remote_tx,
+            live_client_slots: AtomicUsize::new(0),
             message_names,
             signal_catalog,
             metrics: RwLock::new(init_metrics),
+            tls_fingerprint: OnceLock::new(),
         }
+    }
+
+    /// Published in `/api/status` as `tlsFingerprint` (set once when TLS is enabled).
+    pub fn set_tls_fingerprint(&self, fingerprint: String) {
+        let _ = self.tls_fingerprint.set(fingerprint);
+    }
+
+    /// Hardware bus mode as observed from the link, or configured for other drivers.
+    pub fn listen_only(&self) -> bool {
+        self.listen_only
+    }
+
+    /// Remote TX arm state currently in effect on Bus 0.
+    pub fn tx_armed(&self) -> bool {
+        self.tx_armed.load(Ordering::Acquire)
+    }
+
+    pub fn set_tx_armed(&self, armed: bool) {
+        self.tx_armed.store(armed, Ordering::Release);
+    }
+
+    pub fn enable_fd(&self) -> bool {
+        self.enable_fd
+    }
+
+    pub(crate) fn live_client_count(&self) -> usize {
+        self.live_client_slots.load(Ordering::Relaxed)
+    }
+
+    fn live_hello_json(&self) -> String {
+        let hello = LiveHelloDto {
+            msg_type: "HELLO",
+            agent_name: &self.agent_name,
+            hostname: &self.hostname,
+            version: CLI_VERSION,
+            interface: &self.interface,
+            bitrate: self.bitrate,
+            enable_fd: self.enable_fd,
+            listen_only: self.listen_only(),
+            tx_allowed: self.allow_remote_tx,
+            sw_allow_tx: self.allow_remote_tx,
+        };
+        serde_json::to_string(&hello).unwrap_or_default()
     }
 
     pub fn write_metrics<F>(&self, f: F)
@@ -157,8 +236,8 @@ impl SharedAgentState {
             version: CLI_VERSION.to_string(),
             agent_name: self.agent_name.clone(),
             hostname: self.hostname.clone(),
-            listen_only: true,
-            tx_armed: false,
+            listen_only: self.listen_only(),
+            tx_armed: self.tx_armed(),
             interface: self.interface.clone(),
             resolved_device_id: self.resolved_device_id.clone(),
             bitrate: self.bitrate,
@@ -181,6 +260,7 @@ impl SharedAgentState {
             security_violations_rejected: m.security_violations_rejected,
             reconnect_attempts: m.reconnect_attempts,
             uptime_secs: self.started_at.elapsed().as_secs(),
+            tls_fingerprint: self.tls_fingerprint.get().cloned(),
         }
     }
 }
@@ -218,6 +298,27 @@ pub struct AgentStatusDto {
     pub security_violations_rejected: u64,
     pub reconnect_attempts: u64,
     pub uptime_secs: u64,
+    /// SHA-256 of the agent web TLS certificate (`AB:CD:…`) to pin; `None` when serving plaintext.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
+}
+
+/// `/ws/live` greeting, sent once per connection (contract remote-device-v1 §2.3).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveHelloDto<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    agent_name: &'a str,
+    hostname: &'a str,
+    version: &'static str,
+    interface: &'a str,
+    bitrate: u32,
+    enable_fd: bool,
+    listen_only: bool,
+    tx_allowed: bool,
+    /// Compatibility alias of `txAllowed`. Live software TX state is reported as `txArmed`.
+    sw_allow_tx: bool,
 }
 
 /// Read-Only Live Edge Telemetry JSON payload served by `GET /api/live`.
@@ -293,11 +394,18 @@ fn bind_host_name(addr: &SocketAddr) -> Option<String> {
     })
 }
 
-async fn host_guard(
-    State(bind_host): State<Option<Arc<str>>>,
-    req: Request,
-    next: Next,
-) -> Response {
+/// `Host` header policy: loopback names, the non-wildcard bind host, or (Bearer auth on a
+/// `0.0.0.0` / `::` bind, contract remote-device-v1 §2.2) any host.
+#[derive(Clone)]
+struct HostPolicy {
+    bind_host: Option<Arc<str>>,
+    any_host: bool,
+}
+
+async fn host_guard(State(policy): State<HostPolicy>, req: Request, next: Next) -> Response {
+    if policy.any_host {
+        return next.run(req).await;
+    }
     let host = req
         .headers()
         .get(header::HOST)
@@ -305,7 +413,7 @@ async fn host_guard(
         .map(str::to_string)
         .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()));
     match host {
-        Some(h) if web_host_allowed(&h, bind_host.as_deref()) => next.run(req).await,
+        Some(h) if web_host_allowed(&h, policy.bind_host.as_deref()) => next.run(req).await,
         _ => (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "forbidden host" })),
@@ -314,11 +422,391 @@ async fn host_guard(
     }
 }
 
+/// Constant-time byte comparison (length is not secret).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn bearer_matches(req: &Request, token: &WebToken) -> bool {
+    req.headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|got| {
+            constant_time_eq(got.trim().as_bytes(), token.expose_secret().as_bytes())
+        })
+}
+
+async fn bearer_guard(
+    State(token): State<Option<Arc<WebToken>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    match token {
+        Some(tok) if !bearer_matches(&req, &tok) => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(serde_json::json!({ "error": "unauthorized" })),
+        )
+            .into_response(),
+        _ => next.run(req).await,
+    }
+}
+
+/// Max concurrent `/ws/live` clients; the next one gets `503`.
+pub const MAX_LIVE_CLIENTS: usize = 4;
+/// No client message (e.g. `PING` every 3 s) for this long => close.
+const LIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A client whose socket accepts nothing for this long is dropped (never stalls the agent).
+const LIVE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct LiveHub {
+    state: Arc<SharedAgentState>,
+    /// Template receiver; each client calls `resubscribe()`.
+    snapshots: broadcast::Receiver<TelemetrySnapshotDto>,
+    shutdown: watch::Receiver<bool>,
+    bus_mode: Option<Arc<BusModeControl>>,
+}
+
+/// Peer address provided by the TCP or TLS listener.
+#[derive(Clone, Copy)]
+struct LivePeer(SocketAddr);
+
+impl Connected<IncomingStream<'_, TcpListener>> for LivePeer {
+    fn connect_info(stream: IncomingStream<'_, TcpListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+impl Connected<IncomingStream<'_, TlsListener>> for LivePeer {
+    fn connect_info(stream: IncomingStream<'_, TlsListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+/// Releases a `/ws/live` client slot on drop.
+struct LiveSlot {
+    state: Arc<SharedAgentState>,
+    peer: SocketAddr,
+    session: Option<(u64, Instant)>,
+}
+
+impl Drop for LiveSlot {
+    fn drop(&mut self) {
+        self.state.live_client_slots.fetch_sub(1, Ordering::AcqRel);
+        if let Some((conn, started)) = self.session {
+            eprintln!(
+                "[INFO] Direct client disconnected: conn={conn} peer={} duration_s={}",
+                self.peer,
+                started.elapsed().as_secs()
+            );
+        }
+    }
+}
+
+async fn handle_ws_live(
+    State(hub): State<Arc<LiveHub>>,
+    ConnectInfo(LivePeer(peer)): ConnectInfo<LivePeer>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if hub.state.live_client_slots.fetch_add(1, Ordering::AcqRel) >= MAX_LIVE_CLIENTS {
+        hub.state.live_client_slots.fetch_sub(1, Ordering::AcqRel);
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "too many live clients" })),
+        )
+            .into_response();
+    }
+    let slot = LiveSlot {
+        state: Arc::clone(&hub.state),
+        peer,
+        session: None,
+    };
+    let rx = hub.snapshots.resubscribe();
+    let hello = hub.state.live_hello_json();
+    let shutdown = hub.shutdown.clone();
+    let ctl = (Arc::clone(&hub.state), hub.bus_mode.clone());
+    ws.on_upgrade(move |socket| run_live_client(socket, rx, hello, shutdown, ctl, slot))
+}
+
+/// Client -> agent `/ws/live` text frame: `PING`, `SET_BUS_MODE`, `PANIC_STOP` or `TX_FRAME`
+/// (direct channel only; remote-device-v1 §2.3, remote-tx-v1 §1).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientMsg {
+    #[serde(rename = "type")]
+    msg_type: String,
+    timestamp_ms: Option<u64>,
+    listen_only: Option<bool>,
+    arm_tx: Option<bool>,
+    seq: Option<u32>,
+    arb_id: Option<u32>,
+    is_extended: Option<bool>,
+    is_fd: Option<bool>,
+    is_brs: Option<bool>,
+    data: Option<Vec<u8>>,
+}
+
+/// Max `TX_FRAME`s accepted per connection per second (remote-tx-v1 §1.3).
+const TX_RATE_LIMIT_PER_SEC: u32 = 10_000;
+
+static NEXT_LIVE_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn bus_mode_json(reply: BusModeReply) -> serde_json::Value {
+    serde_json::json!({
+        "type": "BUS_MODE",
+        "listenOnly": reply.listen_only,
+        "txArmed": reply.tx_armed,
+        "ok": reply.ok,
+        "error": reply.error,
+    })
+}
+
+fn unavailable_reply(state: &SharedAgentState, error: &str) -> BusModeReply {
+    BusModeReply {
+        listen_only: state.listen_only(),
+        tx_armed: state.tx_armed(),
+        ok: false,
+        error: Some(error.into()),
+    }
+}
+
+async fn handle_set_bus_mode(
+    state: &SharedAgentState,
+    bus_mode: Option<&BusModeControl>,
+    conn: u64,
+    msg: &ClientMsg,
+) -> serde_json::Value {
+    bus_mode_json(match (bus_mode, msg.listen_only) {
+        (Some(ctl), listen_only) => {
+            ctl.set_mode(conn, listen_only, msg.arm_tx.unwrap_or(false))
+                .await
+        }
+        (None, _) => unavailable_reply(state, "bus mode control unavailable"),
+    })
+}
+
+/// Per-connection `TX_FRAME` rate limiter (fixed 1 s window).
+struct TxRateLimiter {
+    window_start: Instant,
+    count: u32,
+    dropped: u64,
+}
+
+impl TxRateLimiter {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            count: 0,
+            dropped: 0,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if self.count >= TX_RATE_LIMIT_PER_SEC {
+            self.dropped += 1;
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
+impl Drop for TxRateLimiter {
+    fn drop(&mut self) {
+        if self.dropped > 0 {
+            eprintln!(
+                "[WARN] /ws/live client dropped {} rate-limited TX_FRAME(s)",
+                self.dropped
+            );
+        }
+    }
+}
+
+/// Validates and sends one `TX_FRAME`; `Some(TX_ERROR)` on failure, `None` on success.
+async fn handle_tx_frame(
+    state: &SharedAgentState,
+    bus_mode: Option<&Arc<BusModeControl>>,
+    conn: u64,
+    limiter: &mut TxRateLimiter,
+    msg: ClientMsg,
+) -> Option<serde_json::Value> {
+    let seq = msg.seq.unwrap_or(0);
+    let res = (async {
+        let ctl = bus_mode.ok_or("remote TX unavailable")?;
+        if !limiter.allow(Instant::now()) {
+            return Err("rate limited".to_string());
+        }
+        if !ctl.is_controller(conn) {
+            return Err(if state.tx_armed() {
+                "another client controls TX".to_string()
+            } else {
+                "TX is not armed".to_string()
+            });
+        }
+        let (Some(arb_id), Some(data)) = (msg.arb_id, msg.data) else {
+            return Err("arbId and data are required".to_string());
+        };
+        let frame = RemoteTxFrame {
+            arb_id,
+            is_extended: msg.is_extended.unwrap_or(false),
+            is_fd: msg.is_fd.unwrap_or(false),
+            is_brs: msg.is_brs.unwrap_or(false),
+            data,
+        };
+        frame.validate(state.enable_fd())?;
+        // The engine waits up to 50 ms for the bus I/O thread: keep it off the async workers.
+        let ctl = Arc::clone(ctl);
+        tokio::task::spawn_blocking(move || ctl.transmit(frame))
+            .await
+            .map_err(|e| format!("TX task failed: {e}"))?
+    })
+    .await;
+    res.err()
+        .map(|error| serde_json::json!({ "type": "TX_ERROR", "seq": seq, "error": error }))
+}
+
+/// Dead-man: releases the TX controller slot when the connection task ends for any reason.
+struct TxControllerGuard {
+    ctl: Option<Arc<BusModeControl>>,
+    conn: u64,
+}
+
+impl Drop for TxControllerGuard {
+    fn drop(&mut self) {
+        let (Some(ctl), Ok(rt)) = (self.ctl.take(), tokio::runtime::Handle::try_current()) else {
+            return;
+        };
+        let conn = self.conn;
+        rt.spawn(async move { ctl.release(conn).await });
+    }
+}
+
+async fn send_live_text(socket: &mut WebSocket, text: String) -> bool {
+    matches!(
+        tokio::time::timeout(LIVE_SEND_TIMEOUT, socket.send(Message::Text(text.into()))).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Per-client 60 Hz loop. A slow client only lags its own broadcast receiver (`Lagged` =>
+/// skipped snapshots, visible as `chronoTruncated` + `chronoSeqStart` gap); the CAN pipeline's
+/// `broadcast::Sender` never waits.
+async fn run_live_client(
+    mut socket: WebSocket,
+    mut rx: broadcast::Receiver<TelemetrySnapshotDto>,
+    hello: String,
+    mut shutdown: watch::Receiver<bool>,
+    (state, bus_mode): (Arc<SharedAgentState>, Option<Arc<BusModeControl>>),
+    mut slot: LiveSlot,
+) {
+    let conn = NEXT_LIVE_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    slot.session = Some((conn, Instant::now()));
+    eprintln!(
+        "[INFO] Direct client connected: conn={conn} peer={}",
+        slot.peer
+    );
+    let _tx_guard = TxControllerGuard {
+        ctl: bus_mode.clone(),
+        conn,
+    };
+    let mut tx_limiter = TxRateLimiter::new();
+    if !send_live_text(&mut socket, hello).await {
+        return;
+    }
+    let mut accum = ChronoAccumulator::new();
+    let idle = tokio::time::sleep(LIVE_IDLE_TIMEOUT);
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            _ = &mut idle => break,
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            msg = socket.recv() => {
+                let Some(Ok(msg)) = msg else { return };
+                idle.as_mut().reset(tokio::time::Instant::now() + LIVE_IDLE_TIMEOUT);
+                match msg {
+                    Message::Text(text) => {
+                        let reply = match serde_json::from_str::<ClientMsg>(text.as_str()) {
+                            Ok(cmsg) => match cmsg.msg_type.as_str() {
+                                "PING" => Some(serde_json::json!({
+                                    "type": "PONG",
+                                    "timestampMs": cmsg.timestamp_ms.unwrap_or_else(unix_now_ms),
+                                })),
+                                "SET_BUS_MODE" => Some(
+                                    handle_set_bus_mode(&state, bus_mode.as_deref(), conn, &cmsg)
+                                        .await,
+                                ),
+                                "PANIC_STOP" => Some(bus_mode_json(match bus_mode.as_deref() {
+                                    Some(ctl) => {
+                                        eprintln!("[INFO] Remote Panic Stop requested: conn={conn}");
+                                        ctl.panic_stop().await
+                                    }
+                                    None => unavailable_reply(&state, "bus mode control unavailable"),
+                                })),
+                                "TX_FRAME" => {
+                                    handle_tx_frame(&state, bus_mode.as_ref(), conn, &mut tx_limiter, cmsg)
+                                        .await
+                                }
+                                _ => None,
+                            },
+                            // Malformed TX_FRAME (e.g. a data byte > 255): still answer with its seq.
+                            Err(e) => serde_json::from_str::<serde_json::Value>(text.as_str())
+                                .ok()
+                                .filter(|v| v["type"] == "TX_FRAME")
+                                .map(|v| serde_json::json!({
+                                    "type": "TX_ERROR",
+                                    "seq": v["seq"].as_u64().unwrap_or(0),
+                                    "error": format!("malformed TX_FRAME: {e}"),
+                                })),
+                        };
+                        if let Some(reply) = reply {
+                            if !send_live_text(&mut socket, reply.to_string()).await {
+                                return;
+                            }
+                        }
+                    }
+                    Message::Close(_) => return,
+                    _ => {}
+                }
+            }
+            snap = rx.recv() => match snap {
+                Ok(snap) => {
+                    accum.push(&snap);
+                    let (chrono, start, truncated) = accum.drain();
+                    let mut frame = coalesce_and_convert_snapshot(&snap, chrono);
+                    frame.chrono_seq_start = Some(start);
+                    frame.chrono_truncated = Some(truncated);
+                    let env = OutboundTelemetrySnapshotEnvelope {
+                        msg_type: "TELEMETRY_SNAPSHOT",
+                        snapshot: &frame,
+                    };
+                    let Ok(payload) = serde_json::to_string(&env) else { continue };
+                    if !send_live_text(&mut socket, payload).await {
+                        return;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+    let _ = tokio::time::timeout(LIVE_SEND_TIMEOUT, socket.send(Message::Close(None))).await;
+}
+
 /// Builds the strictly Read-Only `axum` router exposing `GET /`, `GET /index.html`,
 /// `GET /api/live`, `GET /api/status`, and `GET /api/health`. Only loopback `Host` headers are
-/// accepted (see [`build_status_router_for_bind`] for non-loopback binds).
+/// accepted and no auth / `/ws/live` is configured (see [`spawn_web_status_server`]).
 pub fn build_status_router(state: Arc<SharedAgentState>) -> Router {
-    build_status_router_with_host(state, None)
+    build_router(state, None, None, None, WebRoutes::All)
 }
 
 /// Same as [`build_status_router`], additionally accepting the bind address as `Host`.
@@ -326,45 +814,266 @@ pub fn build_status_router_for_bind(
     state: Arc<SharedAgentState>,
     bind_addr: &SocketAddr,
 ) -> Router {
-    build_status_router_with_host(state, bind_host_name(bind_addr))
+    build_router(state, Some(bind_addr), None, None, WebRoutes::All)
 }
 
-fn build_status_router_with_host(
+/// Which route set one listener serves (`[web] ws_bind` splits browser HMI and desktop live stream).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WebRoutes {
+    /// One listener: every route (no `ws_bind`, or `ws_bind == bind`).
+    #[default]
+    All,
+    /// Browser web UI: `/`, `/index.html`, `/api/health`, `/api/live`, `/api/status`.
+    Hmi,
+    /// Desktop live endpoint: `/ws/live`, `/api/health`.
+    Live,
+}
+
+fn build_router(
     state: Arc<SharedAgentState>,
-    bind_host: Option<String>,
+    bind_addr: Option<&SocketAddr>,
+    token: Option<WebToken>,
+    live: Option<LiveHub>,
+    routes: WebRoutes,
 ) -> Router {
-    let bind_host: Option<Arc<str>> = bind_host.map(Arc::from);
-    Router::new()
-        .route("/", get(handle_get_index))
-        .route("/index.html", get(handle_get_index))
-        .route("/api/live", get(handle_get_live))
-        .route("/api/status", get(handle_get_status))
-        .route("/api/health", get(handle_get_health))
+    let policy = HostPolicy {
+        bind_host: bind_addr.and_then(bind_host_name).map(Arc::from),
+        any_host: token.is_some() && bind_addr.is_some_and(|a| a.ip().is_unspecified()),
+    };
+    let mut protected = Router::new();
+    let mut public = Router::new().route("/api/health", get(handle_get_health));
+    if routes != WebRoutes::Live {
+        protected = protected.merge(
+            Router::new()
+                .route("/api/live", get(handle_get_live))
+                .route("/api/status", get(handle_get_status))
+                .with_state(Arc::clone(&state)),
+        );
+        public = public
+            .route("/", get(handle_get_index))
+            .route("/index.html", get(handle_get_index));
+    }
+    if let Some(hub) = live.filter(|_| routes != WebRoutes::Hmi) {
+        protected = protected.merge(
+            Router::new()
+                .route("/ws/live", get(handle_ws_live))
+                .with_state(Arc::new(hub)),
+        );
+    }
+    // `route_layer`: unknown paths stay 404 instead of 401 (split listeners have disjoint routes).
+    let protected = protected.route_layer(middleware::from_fn_with_state(
+        token.map(Arc::new),
+        bearer_guard,
+    ));
+    public
         .with_state(state)
-        .layer(middleware::from_fn_with_state(bind_host, host_guard))
+        .merge(protected)
+        .layer(middleware::from_fn_with_state(policy, host_guard))
+}
+
+/// Optional extras for [`spawn_web_status_server`] (contract remote-device-v1 §2).
+#[derive(Default)]
+pub struct WebServerOptions {
+    /// Bearer token for `/ws/live`, `/api/live`, `/api/status`.
+    pub token: Option<WebToken>,
+    /// Serve HTTPS / WSS with this config.
+    pub tls: Option<Arc<ServerConfig>>,
+    /// 60 Hz pipeline snapshots; enables `GET /ws/live`.
+    pub snapshots: Option<broadcast::Receiver<TelemetrySnapshotDto>>,
+    /// Enables `SET_BUS_MODE` on `/ws/live`.
+    pub bus_mode: Option<Arc<BusModeControl>>,
+    /// Route set served by this listener.
+    pub routes: WebRoutes,
 }
 
 /// Binds a `TcpListener` on `bind_addr` and spawns the read-only `axum` server with clean graceful shutdown.
 pub async fn spawn_web_status_server(
     bind_addr: &str,
     state: Arc<SharedAgentState>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    opts: WebServerOptions,
 ) -> Result<(SocketAddr, JoinHandle<()>), std::io::Error> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let router = build_status_router_for_bind(state, &local_addr);
-
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                if !*shutdown_rx.borrow() {
-                    let _ = shutdown_rx.changed().await;
-                }
-            })
-            .await;
+    let live = opts.snapshots.map(|snapshots| LiveHub {
+        state: Arc::clone(&state),
+        snapshots,
+        shutdown: shutdown_rx.clone(),
+        bus_mode: opts.bus_mode,
     });
+    let router = build_router(state, Some(&local_addr), opts.token, live, opts.routes);
+
+    let mut graceful_rx = shutdown_rx;
+    let graceful = async move {
+        if !*graceful_rx.borrow() {
+            let _ = graceful_rx.changed().await;
+        }
+    };
+    let handle = match opts.tls {
+        None => tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<LivePeer>(),
+            )
+            .with_graceful_shutdown(graceful)
+            .await;
+        }),
+        Some(tls) => {
+            let tls_listener = TlsListener::spawn(listener, TlsAcceptor::from(tls), local_addr);
+            tokio::spawn(async move {
+                let _ = axum::serve(
+                    tls_listener,
+                    router.into_make_service_with_connect_info::<LivePeer>(),
+                )
+                .with_graceful_shutdown(graceful)
+                .await;
+            })
+        }
+    };
 
     Ok((local_addr, handle))
+}
+
+/// `axum::serve` listener yielding completed TLS sessions. Handshakes run in their own tasks
+/// (with a timeout) so one stalled client never blocks `accept`.
+struct TlsListener {
+    rx: mpsc::Receiver<(tokio_rustls::server::TlsStream<TcpStream>, SocketAddr)>,
+    local_addr: SocketAddr,
+}
+
+impl TlsListener {
+    fn spawn(listener: TcpListener, acceptor: TlsAcceptor, local_addr: SocketAddr) -> Self {
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    // `axum::serve` dropped the listener (shutdown).
+                    _ = tx.closed() => break,
+                    res = listener.accept() => {
+                        let Ok((tcp, peer)) = res else {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        };
+                        let acceptor = acceptor.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(Ok(tls)) =
+                                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
+                            {
+                                let _ = tx.send((tls, peer)).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Self { rx, local_addr }
+    }
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = tokio_rustls::server::TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(conn) => conn,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.local_addr)
+    }
+}
+
+/// Self-signed agent web certificate + its pin (contract remote-device-v1 §2.4).
+pub struct WebTlsMaterial {
+    pub server_config: Arc<ServerConfig>,
+    /// SHA-256 of the certificate DER, `AB:CD:…` (upper-case, colon-separated).
+    pub fingerprint: String,
+    pub dir: PathBuf,
+}
+
+/// `$XDG_STATE_HOME/nexuscan/web-tls`, else `~/.local/state/nexuscan/web-tls`.
+pub fn default_web_tls_dir() -> PathBuf {
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("state"))
+        })
+        // shortcut: no HOME at all (bare service env) falls back to the temp dir, so the cert
+        // (and its fingerprint) may not survive a reboot; set [web] tls_dir in that case.
+        .unwrap_or_else(std::env::temp_dir);
+    state_home.join("nexuscan").join("web-tls")
+}
+
+/// Upper-case, colon-separated SHA-256 of `der`.
+pub fn sha256_fingerprint(der: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, der)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Loads `{cert,key}.pem` from `dir`, generating a self-signed pair on first start
+/// (SAN: `localhost` + `hostname`; trust comes from the fingerprint pin, not the SAN).
+pub fn load_or_create_web_tls(dir: &Path, hostname: &str) -> std::io::Result<WebTlsMaterial> {
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    if !(cert_path.is_file() && key_path.is_file()) {
+        std::fs::create_dir_all(dir)?;
+        let key = rcgen::KeyPair::generate().map_err(std::io::Error::other)?;
+        let mut names = vec!["localhost".to_string()];
+        if !hostname.is_empty() && !hostname.eq_ignore_ascii_case("localhost") {
+            names.push(hostname.to_string());
+        }
+        let params = rcgen::CertificateParams::new(names)
+            .or_else(|_| rcgen::CertificateParams::new(vec!["localhost".to_string()]))
+            .map_err(std::io::Error::other)?;
+        let cert = params.self_signed(&key).map_err(std::io::Error::other)?;
+        write_private_file(&key_path, key.serialize_pem().as_bytes())?;
+        std::fs::write(&cert_path, cert.pem())?;
+    }
+    let cert = CertificateDer::from_pem_file(&cert_path).map_err(std::io::Error::other)?;
+    let key = PrivateKeyDer::from_pem_file(&key_path).map_err(std::io::Error::other)?;
+    let fingerprint = sha256_fingerprint(&cert);
+    let server_config = ServerConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(std::io::Error::other)?
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .map_err(std::io::Error::other)?;
+    Ok(WebTlsMaterial {
+        server_config: Arc::new(server_config),
+        fingerprint,
+        dir: dir.to_path_buf(),
+    })
+}
+
+/// Writes `path` readable by the owner only (0600 on unix).
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        // A pre-existing (half-written) file keeps its old mode: tighten it before writing.
+        if path.exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    opts.open(path)?.write_all(bytes)
 }
 
 /// Self-contained, 100% offline industrial dark-mode HTML5 Edge HMI (`GET /` & `GET /index.html`).
@@ -1118,11 +1827,18 @@ pub const EDGE_HMI_INDEX_HTML: &str = r##"<!DOCTYPE html>
     tbody.innerHTML = html;
   }
 
+  // Web token from the URL fragment (`#token=...`): never sent in the request line or Referer.
+  var authHeaders = {};
+  var tokenMatch = /(?:^|[#&])token=([^&]+)/.exec(window.location.hash);
+  if (tokenMatch) {
+    authHeaders["Authorization"] = "Bearer " + decodeURIComponent(tokenMatch[1]);
+  }
+
   async function pollLive() {
     if (inFlight) return;
     inFlight = true;
     try {
-      var res = await fetch("/api/live", { cache: "no-store" });
+      var res = await fetch("/api/live", { cache: "no-store", headers: authHeaders });
       if (res.ok) {
         var json = await res.json();
         lastData = json;
@@ -1178,5 +1894,21 @@ mod host_guard_tests {
         assert!(web_host_allowed("10.0.0.7:8080", bind.as_deref()));
         assert!(!web_host_allowed("10.0.0.8:8080", bind.as_deref()));
         assert_eq!(bind_host_name(&"0.0.0.0:1".parse().unwrap()), None);
+    }
+}
+
+#[cfg(test)]
+mod remote_tx_tests {
+    use super::*;
+
+    #[test]
+    fn tx_rate_limiter_caps_per_second_window() {
+        let mut l = TxRateLimiter::new();
+        let t0 = l.window_start;
+        assert!((0..TX_RATE_LIMIT_PER_SEC).all(|_| l.allow(t0)));
+        assert!(!l.allow(t0 + Duration::from_millis(999)));
+        assert_eq!(l.dropped, 1);
+        assert!(l.allow(t0 + Duration::from_secs(1)));
+        l.dropped = 0; // silence the Drop log in tests
     }
 }

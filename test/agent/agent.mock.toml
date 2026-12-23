@@ -2,8 +2,8 @@
 # Çalıştırma komutu:
 #   ./target/release/nexuscan agent run --config test/agent/agent.mock.toml
 #
-# GÜVENLİK KURALI: Headless saha ajanı donanım güvenliği gereği her zaman
-# koşulsuz `listen_only = true` (Pasif Dinleme) modunda çalışır ve uzaktan TX kabul etmez.
+# Not: Ajanın varsayılanı ACK modudur (`hw_allow_tx = true`); bu dosya `listen_only = true`
+# ile açıkça Pasif Dinleme seçer. Uzaktan TX varsayılan olarak kapalıdır (`sw_allow_tx = false`).
 
 [agent]
 name = "NexusCAN Edge Demo (mock0)"

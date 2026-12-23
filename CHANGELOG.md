@@ -8,11 +8,23 @@ release and the app shows this file under **Help → Changelog**.
 
 ### Added
 - **Agent: encrypted cloud connection.** `nexuscan agent run` connects to `https://` / `wss://` clouds; set `NEXUSCAN_CA_FILE` to trust a self-hosted CA. A dead cloud link is detected within 10 s and reconnected without affecting the local capture.
+- **Agent journal.** See direct client addresses and connection IDs, TX arm events, CAN connection changes, and a thirty-second CAN and TX activity summary with `journalctl -u nexuscan-agent`.
+- **Agent: direct live stream for the desktop app over LAN/VPN.** `nexuscan agent run` now serves `wss://<ip>:<port>/ws/live` (Bearer token + pinned TLS fingerprint printed at startup) and runs without any cloud configuration (web-only).
+- **Agent: ACK mode.** The agent's controller acknowledges frames (default; `hw_allow_tx = false` turns it off), so a sender with no other node on the bus no longer repeats each frame thousands of times. The agent transmits data frames only when remote TX is enabled (below), and its status shows the real mode.
+- Remote agent: a directly connected client can switch Bus 0 between Listen-Only and ACK mode at runtime over `/ws/live` (`SET_BUS_MODE`). Switching mode disarms TX; refused when `require_hw_listen_only` is set; the cloud bridge always rejects this command.
+- **Agent: opt-in remote TX.** Start the agent with `--allow-remote-tx` (or `allow_remote_tx = true`) to let one directly connected desktop arm TX in ACK mode and send frames over `/ws/live`. TX disarms immediately when that client disconnects, goes idle, presses Panic Stop or the agent stops; the cloud can never transmit.
+- **Agent: separate ports for the browser web UI and the desktop live stream.** Set `[web] ws_bind` (or `--ws-bind <ip:port>`) to serve the desktop `/ws/live` WebSocket on its own port; `[web] bind` then serves only the browser web UI and its API.
+
+### Changed
+- **Agent starts in ACK mode by default** (`hw_allow_tx = true`), so a sender on a bus without another acknowledging node is no longer stuck retransmitting. Remote TX stays off (`sw_allow_tx = false`). Use `hw_allow_tx = false` (or `require_hw_listen_only = true`) for passive Listen-Only.
 
 ### Fixed
+- **SocketCAN agent startup.** The agent attaches to an already-up interface and uses the kernel's existing bit timing. Agent deployment, start and stop leave the link and controller mode alone. A Listen-Only request locks software TX, with strict hardware Listen-Only available for a controller that is already silent.
+- **Remote Agent TX.** An explicit `allow_remote_tx = true` lets the desktop arm TX in ACK mode even when the configuration also includes `sw_allow_tx = false`. The desktop recognizes TX permission from older agents and shows whether software TX is currently armed.
 - **Correct cycle times on Linux SocketCAN.** Frames are now stamped with the kernel's receive time instead of the moment the app reads them, so on a busy or slow host (e.g. a BeagleBone agent) a 10 ms message no longer shows a cycle time of ~0.3 ms.
 
 ### Developer
+- `scripts/hil/deploy_agent_bbb.sh` now serves the browser web UI on its own port (`WEB_PORT`, default 8081) next to the desktop `wss` port (`PORT`, default 8080), prints both addresses (`https://<ip>:<WEB_PORT>/#token=…`), and deploys in ACK mode by default (`LISTEN_ONLY=true` for passive).
 - **CI:** Pushes and pull requests that change only Markdown, `docs/`, `planning/`, `.claude/` or `skills-lock.json` skip the build/test matrix and the release. Branch rules now require the single `CI result` check, which passes for skipped documentation-only runs.
 - **Tests:** The Panic Stop write-barrier test no longer fails on slow CI runners (it still fails on an early return), and the trace fuzz targets accept SocketCAN error frames, whose `arb_id` carries the 29-bit error-class mask.
 

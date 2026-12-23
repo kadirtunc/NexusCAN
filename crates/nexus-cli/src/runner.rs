@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, STANDARD_NO_PAD as BASE64_NO_PAD};
 use base64::Engine as _;
@@ -15,10 +16,12 @@ use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
+use crate::config::web_bind_is_loopback;
 use crate::config::EffectiveAgentConfig;
 use crate::http_client::sync_project_database_from_cloud;
 use crate::web_status::{
-    spawn_web_status_server, AgentLiveSnapshotDto, AgentStatusDto, SharedAgentState,
+    default_web_tls_dir, load_or_create_web_tls, spawn_web_status_server, AgentLiveSnapshotDto,
+    AgentStatusDto, SharedAgentState, WebRoutes, WebServerOptions,
 };
 use crate::ws_bridge::{
     coalesce_and_convert_snapshot, run_ws_bridge_supervisor, LoadedEdgeDatabase,
@@ -46,6 +49,14 @@ pub enum RunnerError {
         source: std::io::Error,
     },
 
+    /// Never contains the web token.
+    #[error("Failed to load/create the web TLS certificate in '{dir}': {source}")]
+    WebTls {
+        dir: String,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error(
         "Device token revoked or forbidden by NexusCANCloud (4003); stopping agent permanently"
     )]
@@ -59,14 +70,16 @@ pub enum RunnerError {
 
 /// Handle to a running headless telemetry agent instance (used by `nexuscan agent run` and E2E tests).
 pub struct RunningAgentHandle {
-    engine: Option<PipelineEngine>,
+    engine: Option<Arc<PipelineEngine>>,
+    bus_mode: Arc<BusModeControl>,
     temp_root_dir: PathBuf,
     shared_state: Arc<SharedAgentState>,
     web_local_addr: Option<SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
     ws_join: Option<JoinHandle<WsSupervisorOutcome>>,
     local_ingestor_join: Option<JoinHandle<()>>,
-    web_join: Option<JoinHandle<()>>,
+    /// One web server task, or two when `ws_bind` splits HMI and `/ws/live`.
+    web_joins: Vec<JoinHandle<()>>,
 }
 
 impl RunningAgentHandle {
@@ -85,6 +98,8 @@ impl RunningAgentHandle {
     /// Cleanly closes the WebSocket bridge (`1000`), stops the optional `/api/status` & Edge HMI server,
     /// disconnects all CAN buses (`< 25ms`), and removes temporary runtime directories.
     pub async fn shutdown(mut self) -> AgentStatusDto {
+        // Dead-man: disarm before anything else.
+        self.bus_mode.shutdown().await;
         let _ = self.shutdown_tx.send(true);
         if let Some(ws_handle) = self.ws_join.take() {
             let _ = ws_handle.await;
@@ -92,7 +107,7 @@ impl RunningAgentHandle {
         if let Some(local_handle) = self.local_ingestor_join.take() {
             let _ = local_handle.await;
         }
-        if let Some(web_handle) = self.web_join.take() {
+        for web_handle in self.web_joins.drain(..) {
             let _ = web_handle.await;
         }
 
@@ -108,6 +123,239 @@ impl RunningAgentHandle {
 
         let _ = fs::remove_dir_all(&self.temp_root_dir);
         final_status
+    }
+}
+
+/// Reply to a `/ws/live` `SET_BUS_MODE` / `PANIC_STOP` request (remote-device-v1 §2.3, remote-tx-v1 §1.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusModeReply {
+    /// Mode actually in effect after the request.
+    pub listen_only: bool,
+    /// TX arm state actually in effect after the request.
+    pub tx_armed: bool,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+pub const REMOTE_TX_DISABLED: &str =
+    "remote TX is disabled on this agent (start it with --allow-remote-tx)";
+
+/// Validated `/ws/live` `TX_FRAME` payload (remote-tx-v1 §1.3).
+#[derive(Debug, Clone)]
+pub struct RemoteTxFrame {
+    pub arb_id: u32,
+    pub is_extended: bool,
+    pub is_fd: bool,
+    pub is_brs: bool,
+    pub data: Vec<u8>,
+}
+
+impl RemoteTxFrame {
+    /// Agent-side trust-boundary check, on top of the engine's own arm/panic interlocks.
+    pub fn validate(&self, agent_fd: bool) -> Result<(), String> {
+        let max_id = if self.is_extended { 0x1FFF_FFFF } else { 0x7FF };
+        if self.arb_id > max_id {
+            return Err(format!("arbId 0x{:X} out of range", self.arb_id));
+        }
+        let len = self.data.len();
+        if self.is_fd {
+            if !agent_fd {
+                return Err("CAN-FD is disabled on this agent".into());
+            }
+            if !(len <= 8 || matches!(len, 12 | 16 | 20 | 24 | 32 | 48 | 64)) {
+                return Err(format!("invalid CAN-FD length {len}"));
+            }
+        } else {
+            if self.is_brs {
+                return Err("BRS requires a CAN-FD frame".into());
+            }
+            if len > 8 {
+                return Err(format!("classic CAN length {len} exceeds 8"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub const BUS_MODE_OWNED_BY_AGENT: &str = "bus hardware mode is owned by the agent";
+
+/// Remote TX arm of Bus 0, used only by the direct `/ws/live` channel. The hardware mode
+/// (Listen-Only / ACK) comes from the existing SocketCAN link or the adapter configuration
+/// and is never changed at runtime
+/// (remote-agent-hw-mode-v1 §1). TX arms only when `allow_remote_tx` is set, the bus is in ACK
+/// mode and no other connection controls TX (single controller slot, dead-man disarm on release).
+pub struct BusModeControl {
+    engine: Arc<PipelineEngine>,
+    state: Arc<SharedAgentState>,
+    bus_id: u8,
+    interface: String,
+    allow_remote_tx: bool,
+    /// `/ws/live` connection id that armed TX (`0` = none).
+    controller: AtomicU64,
+    /// Serializes arm changes; `true` once the agent is shutting down. Owned guards are moved
+    /// into the blocking engine call so a cancelled request still holds the lock until it finishes.
+    lock: Arc<tokio::sync::Mutex<bool>>,
+}
+
+impl BusModeControl {
+    /// `SET_BUS_MODE{listenOnly?, armTx}` from connection `conn`. `listenOnly`, if present, must
+    /// match the agent's mode. Any request without `armTx:true` leaves TX disarmed (remote-tx-v1 §1.2).
+    pub async fn set_mode(
+        &self,
+        conn: u64,
+        listen_only: Option<bool>,
+        arm_tx: bool,
+    ) -> BusModeReply {
+        let closed = Arc::clone(&self.lock).lock_owned().await;
+        let current = self.state.listen_only();
+        let fail = |e: String| BusModeReply {
+            listen_only: current,
+            tx_armed: self.state.tx_armed(),
+            ok: false,
+            error: Some(e),
+        };
+        if *closed {
+            return fail("agent is shutting down".into());
+        }
+        if listen_only.is_some_and(|lo| lo != current) {
+            return fail(BUS_MODE_OWNED_BY_AGENT.into());
+        }
+        if arm_tx {
+            if !self.allow_remote_tx {
+                return fail(REMOTE_TX_DISABLED.into());
+            }
+            if current {
+                return fail("cannot arm TX: the agent bus is in hardware Listen-Only mode".into());
+            }
+            let owner = self.controller.load(Ordering::Acquire);
+            if owner != 0 && owner != conn {
+                return fail("another client controls TX".into());
+            }
+        }
+        if arm_tx != self.state.tx_armed() {
+            if let Err(e) = self.set_armed(closed, arm_tx, conn).await {
+                return fail(e);
+            }
+        }
+        BusModeReply {
+            listen_only: current,
+            tx_armed: arm_tx,
+            ok: true,
+            error: None,
+        }
+    }
+
+    /// Arms (claiming the controller slot for `conn`) or disarms Bus 0 without a reopen.
+    async fn set_armed(
+        &self,
+        closed: tokio::sync::OwnedMutexGuard<bool>,
+        arm: bool,
+        conn: u64,
+    ) -> Result<(), String> {
+        assert!(
+            !arm || self.allow_remote_tx,
+            "SAFETY INVARIANT VIOLATION: TX may only be armed when allow_remote_tx is set"
+        );
+        if !arm {
+            // Fail-safe: report disarmed before the engine call so no new TX_FRAME is accepted.
+            self.controller.store(0, Ordering::Release);
+            self.state.set_tx_armed(false);
+        } else {
+            self.controller.store(conn, Ordering::Release);
+        }
+        let engine = Arc::clone(&self.engine);
+        let bus = self.bus_id;
+        let res = tokio::task::spawn_blocking(move || {
+            let _closed = closed;
+            engine.cmd_arm_active_bus(bus, arm)
+        })
+        .await
+        .map_err(|e| format!("bus arm task failed: {e}"))
+        .and_then(|r| r.map_err(|e| e.to_string()));
+        match res {
+            Ok(health) if health.tx_armed == arm => {
+                self.state.set_tx_armed(arm);
+                eprintln!(
+                    "[{}] {} remote TX {} (conn={conn})",
+                    if arm { "WARN" } else { "INFO" },
+                    self.interface,
+                    if arm { "ARMED" } else { "disarmed" }
+                );
+                Ok(())
+            }
+            other => {
+                if arm {
+                    self.controller.store(0, Ordering::Release);
+                }
+                let e = match other {
+                    Err(e) => e,
+                    Ok(_) => "engine did not apply the TX arm state".to_string(),
+                };
+                eprintln!(
+                    "[WARN] {} remote TX arm={arm} failed (conn={conn}): {e}",
+                    self.interface
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// `PANIC_STOP` from any authenticated client: disarm, keep the bus mode.
+    pub async fn panic_stop(&self) -> BusModeReply {
+        let closed = Arc::clone(&self.lock).lock_owned().await;
+        let listen_only = self.state.listen_only();
+        let res = if listen_only {
+            Ok(())
+        } else {
+            self.set_armed(closed, false, 0).await
+        };
+        BusModeReply {
+            listen_only,
+            tx_armed: self.state.tx_armed(),
+            ok: res.is_ok(),
+            error: res.err(),
+        }
+    }
+
+    /// Dead-man: connection `conn` is gone (close / error / idle timeout); disarm if it was the
+    /// TX controller. ACK mode is kept.
+    pub async fn release(&self, conn: u64) {
+        let closed = Arc::clone(&self.lock).lock_owned().await;
+        if conn != 0 && self.controller.load(Ordering::Acquire) == conn {
+            let _ = self.set_armed(closed, false, conn).await;
+        }
+    }
+
+    /// True when `conn` armed TX and the arm is still in effect.
+    pub fn is_controller(&self, conn: u64) -> bool {
+        conn != 0 && self.controller.load(Ordering::Acquire) == conn && self.state.tx_armed()
+    }
+
+    /// Sends one validated `TX_FRAME` on Bus 0. The engine re-checks Listen-Only / arm / panic.
+    /// Blocks up to the engine's TX-completion timeout (50 ms): call off the async loop.
+    pub fn transmit(&self, frame: RemoteTxFrame) -> Result<(), String> {
+        self.engine
+            .cmd_transmit_raw_frame(
+                self.bus_id,
+                frame.arb_id,
+                frame.is_extended,
+                frame.is_fd,
+                frame.is_brs,
+                frame.data,
+                None,
+                None,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Agent shutdown: refuse further requests and disarm immediately.
+    async fn shutdown(&self) {
+        let mut closed = Arc::clone(&self.lock).lock_owned().await;
+        *closed = true;
+        if self.state.tx_armed() || self.controller.load(Ordering::Acquire) != 0 {
+            let _ = self.set_armed(closed, false, 0).await;
+        }
     }
 }
 
@@ -132,6 +380,16 @@ async fn run_local_telemetry_ingestor(
     shared_state: Arc<SharedAgentState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    const JOURNAL_INTERVAL: Duration = Duration::from_secs(30);
+    let mut journal_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + JOURNAL_INTERVAL,
+        JOURNAL_INTERVAL,
+    );
+    journal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut bus_connected = true;
+    let mut tx_armed = false;
+    let mut total_tx = 0u64;
+    let mut reported_tx = 0u64;
     loop {
         tokio::select! {
             changed = shutdown_rx.changed() => {
@@ -139,9 +397,39 @@ async fn run_local_telemetry_ingestor(
                     break;
                 }
             }
+            _ = journal_tick.tick() => {
+                let status = shared_state.snapshot();
+                let tx_frames = total_tx.saturating_sub(reported_tx);
+                reported_tx = total_tx;
+                let can_mode = if status.listen_only { "listen_only" } else { "ack" };
+                eprintln!(
+                    "[INFO] Agent status: interface={} can_connected={bus_connected} hw_mode={can_mode} live_clients={} cloud_connected={} tx_armed={tx_armed} tx_active_in_window={} tx_frames_in_window={tx_frames} tx_total={total_tx} rx_total={} rx_fps={:.1} dropped={} uptime_s={}",
+                    status.interface,
+                    shared_state.live_client_count(),
+                    status.cloud_connected,
+                    tx_frames > 0,
+                    status.total_frames_rx,
+                    status.fps_rx,
+                    status.dropped_frames,
+                    status.uptime_secs,
+                );
+            }
             res = rx.recv() => {
                 match res {
                     Ok(snap) => {
+                        let bus = snap.buses.iter().find(|bus| bus.bus_id == 0 && bus.connected);
+                        let connected = bus.is_some();
+                        if connected != bus_connected {
+                            eprintln!(
+                                "[{}] Agent CAN channel {}: interface={}",
+                                if connected { "INFO" } else { "WARN" },
+                                if connected { "connected" } else { "disconnected" },
+                                shared_state.snapshot().interface,
+                            );
+                            bus_connected = connected;
+                        }
+                        tx_armed = bus.is_some_and(|bus| bus.tx_armed);
+                        total_tx = snap.total_frames_tx;
                         let coalesced = coalesce_and_convert_snapshot(&snap, Vec::new());
                         shared_state.update_live_telemetry(coalesced);
                     }
@@ -153,55 +441,58 @@ async fn run_local_telemetry_ingestor(
     }
 }
 
-/// Starts the `PipelineEngine`, opens Bus `0` in strict `listen_only = true` mode,
+/// Starts the `PipelineEngine`, opens Bus `0` (Listen-Only unless `listen_only = false`; TX disarmed),
 /// loads/syncs any `.dbc`/`.kcd` database, starts the optional Read-Only Edge Web HMI,
 /// and spawns the `NexusCANCloud` WebSocket bridge task.
 pub async fn spawn_agent_runtime(
     config: EffectiveAgentConfig,
 ) -> Result<RunningAgentHandle, RunnerError> {
-    if config.forced_listen_only_override {
-        eprintln!(
-            "[SAFETY] Active TX configuration override rejected: NexusCAN headless field agent enforces listen_only = true (passive bus observation only)."
-        );
-    }
-
+    let (config, hardware_listen_only) = resolve_running_link(config)?;
     let (temp_root_dir, projects_dir, traces_dir) = create_isolated_runtime_dirs();
-    let engine = PipelineEngine::with_storage_dirs(
+    let engine = Arc::new(PipelineEngine::with_storage_dirs(
         DriverRegistry::with_builtin_drivers(),
         projects_dir,
         traces_dir,
-    );
+    ));
 
-    // 1. Open CAN / CAN-FD Bus 0 with hard listen_only == true assertion
+    // 1. Open CAN / CAN-FD Bus 0 in the configured mode (Listen-Only unless listen_only = false)
     let channel_cfg = config.to_channel_config_dto();
-    assert!(
-        channel_cfg.listen_only,
-        "SAFETY INVARIANT VIOLATION: ChannelConfigDto.listen_only must be true"
+    assert_eq!(
+        channel_cfg.listen_only, config.listen_only,
+        "SAFETY INVARIANT VIOLATION: ChannelConfigDto.listen_only must match the configuration"
     );
 
-    let bus_health = match engine.cmd_connect_bus(config.resolved_device_id.clone(), channel_cfg) {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&temp_root_dir);
-            if e.is_hw_listen_only_unavailable() {
-                return Err(RunnerError::HardwareListenOnlyUnavailable(e.to_string()));
+    let bus_health =
+        match engine.cmd_connect_bus(config.resolved_device_id.clone(), channel_cfg.clone()) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&temp_root_dir);
+                if e.is_hw_listen_only_unavailable() {
+                    return Err(RunnerError::HardwareListenOnlyUnavailable(e.to_string()));
+                }
+                return Err(RunnerError::Hal(e));
             }
-            return Err(RunnerError::Hal(e));
-        }
-    };
+        };
     assert!(
-        bus_health.listen_only && !bus_health.tx_armed,
-        "SAFETY INVARIANT VIOLATION: connected bus must report listen_only=true and tx_armed=false"
+        bus_health.listen_only == config.listen_only && !bus_health.tx_armed,
+        "SAFETY INVARIANT VIOLATION: connected bus must report the configured listen_only and tx_armed=false"
     );
 
     eprintln!(
-        "[INFO] Opened CAN channel '{}' ({}) at {} bps (FD: {}, data: {} bps, Listen-Only: true)",
+        "[INFO] Opened CAN channel '{}' ({}) at {} bps (FD: {}, data: {} bps, Listen-Only: {})",
         bus_health.channel_name,
         bus_health.device_id,
         config.bitrate,
         config.enable_fd,
-        config.data_bitrate
+        config.data_bitrate,
+        config.listen_only
     );
+    if hardware_listen_only == Some(false) {
+        eprintln!(
+            "[INFO] {} controller is in its existing ACK mode.",
+            bus_health.channel_name
+        );
+    }
 
     // 2. Load local `--dbc` database OR auto-sync active project database from Cloud
     let loaded_db: Option<LoadedEdgeDatabase> = if let Some(local_dbc) = &config.dbc_path {
@@ -237,8 +528,8 @@ pub async fn spawn_agent_runtime(
             schema.signals.len()
         );
         Some(LoadedEdgeDatabase::new(file_name, schema, &raw_bytes))
-    } else if config.auto_sync_dbc {
-        match sync_project_database_from_cloud(&config.cloud_url, &config.project_id, &config.token)
+    } else if let (true, Some(cloud_token)) = (config.auto_sync_dbc, config.token.as_ref()) {
+        match sync_project_database_from_cloud(&config.cloud_url, &config.project_id, cloud_token)
             .await
         {
             Ok(Some(synced)) => {
@@ -289,40 +580,126 @@ pub async fn spawn_agent_runtime(
         None
     };
 
-    let shared_state = Arc::new(SharedAgentState::new(
+    let shared_state = Arc::new(SharedAgentState::with_hardware_mode(
         &config,
+        hardware_listen_only,
         loaded_db.as_ref().map(|d| d.db_name.clone()),
         loaded_db.as_ref().map(|d| &d.schema),
     ));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let bus_mode = Arc::new(BusModeControl {
+        engine: Arc::clone(&engine),
+        state: Arc::clone(&shared_state),
+        bus_id: channel_cfg.bus_id,
+        interface: config.interface.clone(),
+        allow_remote_tx: config.allow_remote_tx,
+        controller: AtomicU64::new(0),
+        lock: Arc::new(tokio::sync::Mutex::new(false)),
+    });
 
     // 3. Optional Read-Only Local Edge Web HMI & `/api/status` Server
-    let (web_local_addr, web_join) = if config.web_enabled {
-        match spawn_web_status_server(
-            &config.web_bind,
-            Arc::clone(&shared_state),
-            shutdown_rx.clone(),
-        )
-        .await
-        {
-            Ok((addr, join)) => {
-                eprintln!(
-                    "[INFO] Local Read-Only Web HMI listening on http://{addr}/ (API: http://{addr}/api/status)"
-                );
-                (Some(addr), Some(join))
+    let mut web_local_addr = None;
+    let mut web_joins = Vec::new();
+    if config.web_enabled {
+        let tls = if config.web_tls {
+            let dir = config
+                .web_tls_dir
+                .clone()
+                .unwrap_or_else(default_web_tls_dir);
+            match load_or_create_web_tls(&dir, &config.hostname) {
+                Ok(material) => {
+                    println!("TLS fingerprint (SHA-256): {}", material.fingerprint);
+                    eprintln!("[INFO] Web TLS certificate: {}", material.dir.display());
+                    shared_state.set_tls_fingerprint(material.fingerprint);
+                    Some(material.server_config)
+                }
+                Err(source) => {
+                    engine.cmd_disconnect_all_buses();
+                    let _ = fs::remove_dir_all(&temp_root_dir);
+                    return Err(RunnerError::WebTls {
+                        dir: dir.display().to_string(),
+                        source,
+                    });
+                }
             }
-            Err(source) => {
-                engine.cmd_disconnect_all_buses();
-                let _ = fs::remove_dir_all(&temp_root_dir);
-                return Err(RunnerError::WebBind {
-                    bind: config.web_bind.clone(),
-                    source,
-                });
+        } else {
+            let public = std::iter::once(&config.web_bind)
+                .chain(config.ws_bind.as_ref())
+                .find(|b| !web_bind_is_loopback(b));
+            if let Some(bind) = public {
+                println!(
+                    "[WARN] plaintext: web server on '{bind}' without TLS (allow_plaintext) - use only on a VPN / trusted network"
+                );
+            }
+            None
+        };
+        let (http, ws) = if tls.is_some() {
+            ("https", "wss")
+        } else {
+            ("http", "ws")
+        };
+        let token_hint = if config.web_token.is_some() {
+            "  (open with #token=<token> appended)"
+        } else {
+            ""
+        };
+        let listeners = match &config.ws_bind {
+            None => vec![(config.web_bind.as_str(), WebRoutes::All)],
+            Some(ws_bind) => vec![
+                (config.web_bind.as_str(), WebRoutes::Hmi),
+                (ws_bind.as_str(), WebRoutes::Live),
+            ],
+        };
+        for (bind, routes) in listeners {
+            let opts = WebServerOptions {
+                token: config.web_token.clone(),
+                tls: tls.clone(),
+                snapshots: (routes != WebRoutes::Hmi).then(|| engine.subscribe()),
+                bus_mode: Some(Arc::clone(&bus_mode)),
+                routes,
+            };
+            match spawn_web_status_server(
+                bind,
+                Arc::clone(&shared_state),
+                shutdown_rx.clone(),
+                opts,
+            )
+            .await
+            {
+                Ok((addr, join)) => {
+                    match routes {
+                        WebRoutes::All => eprintln!(
+                            "[INFO] Web HMI (browser): {http}://{addr}/{token_hint}; API: {http}://{addr}/api/status, desktop live endpoint: {ws}://{addr}/ws/live, auth: {}",
+                            if config.web_token.is_some() { "Bearer token" } else { "none (loopback)" }
+                        ),
+                        WebRoutes::Hmi => {
+                            eprintln!("[INFO] Web HMI (browser): {http}://{addr}/{token_hint}");
+                        }
+                        WebRoutes::Live => {
+                            eprintln!("[INFO] Desktop live endpoint: {ws}://{addr}/ws/live");
+                        }
+                    }
+                    if routes != WebRoutes::Live {
+                        web_local_addr = Some(addr);
+                    }
+                    web_joins.push(join);
+                }
+                Err(source) => {
+                    // Stop a listener that already started before cleaning up.
+                    let _ = shutdown_tx.send(true);
+                    for join in web_joins {
+                        let _ = join.await;
+                    }
+                    engine.cmd_disconnect_all_buses();
+                    let _ = fs::remove_dir_all(&temp_root_dir);
+                    return Err(RunnerError::WebBind {
+                        bind: bind.to_string(),
+                        source,
+                    });
+                }
             }
         }
-    } else {
-        (None, None)
-    };
+    }
 
     // 4. Spawn dedicated 60Hz local state updater so `/api/live` & `/` work 100% offline
     let local_rx = engine.subscribe();
@@ -332,31 +709,67 @@ pub async fn spawn_agent_runtime(
         run_local_telemetry_ingestor(local_rx, local_state, local_shutdown).await;
     });
 
-    // 5. Subscribe to 60Hz `StateTable` telemetry and spawn non-blocking WebSocket bridge supervisor
-    let snapshot_rx = engine.subscribe();
-    let ws_state = Arc::clone(&shared_state);
-    let ws_shutdown = shutdown_rx.clone();
-    let ws_join = tokio::spawn(async move {
-        run_ws_bridge_supervisor(config, loaded_db, snapshot_rx, ws_state, ws_shutdown).await
-    });
+    // 5. Subscribe to 60Hz `StateTable` telemetry and spawn non-blocking WebSocket bridge
+    // supervisor (only when NexusCANCloud is configured; otherwise the agent is web-only).
+    let ws_join = if config.cloud_enabled() {
+        let snapshot_rx = engine.subscribe();
+        let ws_state = Arc::clone(&shared_state);
+        let ws_shutdown = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            run_ws_bridge_supervisor(config, loaded_db, snapshot_rx, ws_state, ws_shutdown).await
+        }))
+    } else {
+        eprintln!("[INFO] No NexusCANCloud configured: running web-only (CAN + local web server).");
+        None
+    };
 
     Ok(RunningAgentHandle {
         engine: Some(engine),
+        bus_mode,
         temp_root_dir,
         shared_state,
         web_local_addr,
         shutdown_tx,
-        ws_join: Some(ws_join),
+        ws_join,
         local_ingestor_join: Some(local_ingestor_join),
-        web_join,
+        web_joins,
     })
+}
+
+/// Adopts kernel link settings before opening the agent socket. The configured
+/// Listen-Only request can still lock software TX on a controller in ACK mode.
+fn resolve_running_link(
+    config: EffectiveAgentConfig,
+) -> Result<(EffectiveAgentConfig, Option<bool>), RunnerError> {
+    #[cfg(target_os = "linux")]
+    if let Some(iface) = config.resolved_device_id.strip_prefix("socketcan:") {
+        let link = nexus_hal::SocketCanDriver::existing_link(iface).map_err(HalError::from)?;
+        let mut config = config;
+        config.bitrate = link.bitrate.unwrap_or(config.bitrate);
+        config.enable_fd &= link.enable_fd;
+        if config.enable_fd {
+            config.data_bitrate = link.data_bitrate.unwrap_or(config.data_bitrate);
+        }
+        if link.listen_only == Some(true) {
+            config.listen_only = true;
+            config.allow_remote_tx = false;
+        }
+        return Ok((config, link.listen_only));
+    }
+    Ok((config, None))
 }
 
 /// Runs the headless field telemetry agent until `SIGINT` (`Ctrl+C`), `SIGTERM`, or permanent
 /// `4003` token revocation occurs, performing deterministic graceful hardware & server cleanup.
 pub async fn run_agent_until_signal(config: EffectiveAgentConfig) -> Result<(), RunnerError> {
     let mut handle = spawn_agent_runtime(config).await?;
-    let mut ws_join = handle.ws_join.take().expect("ws_join present");
+    let Some(mut ws_join) = handle.ws_join.take() else {
+        wait_for_os_termination_signal().await;
+        eprintln!("[INFO] Shutdown signal received; closing CAN channels...");
+        let _ = handle.shutdown().await;
+        eprintln!("[INFO] NexusCAN headless agent stopped cleanly.");
+        return Ok(());
+    };
 
     tokio::select! {
         _ = wait_for_os_termination_signal() => {
@@ -404,5 +817,47 @@ async fn wait_for_os_termination_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RemoteTxFrame;
+
+    fn f(arb_id: u32, is_extended: bool, is_fd: bool, is_brs: bool, len: usize) -> RemoteTxFrame {
+        RemoteTxFrame {
+            arb_id,
+            is_extended,
+            is_fd,
+            is_brs,
+            data: vec![0; len],
+        }
+    }
+
+    #[test]
+    fn remote_tx_frame_validation_matrix() {
+        assert!(f(0x7FF, false, false, false, 8).validate(false).is_ok());
+        assert!(f(0x800, false, false, false, 1).validate(true).is_err());
+        assert!(f(0x1FFF_FFFF, true, false, false, 0)
+            .validate(false)
+            .is_ok());
+        assert!(f(0x2000_0000, true, false, false, 0)
+            .validate(true)
+            .is_err());
+        assert!(f(0x100, false, false, false, 9).validate(true).is_err());
+        assert!(f(0x100, false, false, true, 1).validate(true).is_err());
+        assert!(f(0x100, false, true, false, 8).validate(false).is_err());
+        for ok in [0, 5, 8, 12, 16, 20, 24, 32, 48, 64] {
+            assert!(
+                f(0x100, false, true, true, ok).validate(true).is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [9, 13, 33, 65] {
+            assert!(
+                f(0x100, false, true, false, bad).validate(true).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
