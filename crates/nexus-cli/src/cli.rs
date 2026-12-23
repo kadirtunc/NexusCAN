@@ -18,6 +18,7 @@ pub enum HelpTopic {
     Root,
     Agent,
     AgentRun,
+    AgentPair,
     Dbc,
     DbcLint,
     CansubSelftest,
@@ -34,6 +35,7 @@ impl HelpTopic {
                  \n\
                  COMMANDS:\n\
                  \x20 agent run [FLAGS]       Start Listen-Only CAN/CAN-FD to NexusCANCloud telemetry bridge\n\
+                 \x20 agent pair [FLAGS]      Pair this host with NexusCANCloud using an NXC-XXXX-XXXX code\n\
                  \x20 agent version           Print exact agent CLI version (0.1.0-cli)\n\
                  \x20 dbc lint <file.dbc|kcd> Parse, compile, and validate a Vector .dbc or Kayak .kcd file\n\
                  \x20 cansub-selftest <host>  CSS Electronics CANsub device acceptance test (JSON report)\n\
@@ -50,6 +52,7 @@ impl HelpTopic {
                  \n\
                  SUBCOMMANDS:\n\
                  \x20 run       Connect CAN/CAN-FD adapter in strict Listen-Only mode and stream to NexusCANCloud\n\
+                 \x20 pair      Pair with NexusCANCloud by code and store the device token in agent.toml\n\
                  \x20 version   Print exact agent CLI version (0.1.0-cli)\n\
                  \n\
                  OPTIONS:\n\
@@ -93,6 +96,8 @@ impl HelpTopic {
                  \x20     --dbitrate <bps>         CAN-FD data phase bitrate (default: 2000000)\n\
                  \x20     --dbc <path>             Optional local .dbc or .kcd signal database file\n\
                  \x20     --auto-sync-dbc [bool]   Auto-download active project DBC from Cloud (default: true)\n\
+                 \x20     --cloud-database <name|id>\n\
+                 \x20                              Project database to auto-download (default: the first one)\n\
                  \x20     --web <ip:port>          Enable local read-only HTTP /api/status server (e.g. 127.0.0.1:8080)\n\
                  \x20     --ws-bind <ip:port>      Serve /ws/live (desktop) on its own listener; --web then serves\n\
                  \x20                              only the browser web UI + /api/*. Default: same as --web\n\
@@ -113,6 +118,25 @@ impl HelpTopic {
                  \x20     --allow-remote-tx [bool] Let one authenticated /ws/live client arm TX; requires\n\
                  \x20                              --hw-allow-tx. Takes precedence over --sw-allow-tx. Default: false\n\
                  \x20 -h, --help                   Print help information\n"
+            }
+            Self::AgentPair => {
+                "Pair this host with NexusCANCloud\n\
+                 \n\
+                 Prints an NXC-XXXX-XXXX code. Approve it in the NexusCANCloud web app; the device token\n\
+                 is then stored in agent.toml (0600) and never printed.\n\
+                 \n\
+                 USAGE:\n\
+                 \x20 nexuscan agent pair --cloud <url> [FLAGS]\n\
+                 \n\
+                 FLAGS:\n\
+                 \x20     --cloud <url>    NexusCANCloud base URL (https://; http:// only for loopback)\n\
+                 \x20     --name <name>    Device name shown in the cloud (default: Headless Agent (<hostname>))\n\
+                 \x20 -c, --config <path>  agent.toml to create or update (default: /etc/nexuscan/agent.toml)\n\
+                 \x20 -h, --help           Print help information\n\
+                 \n\
+                 EXIT CODES:\n\
+                 \x20 0   Paired, configuration written\n\
+                 \x20 1   Code expired, request rejected or configuration not writable\n"
             }
             Self::Dbc => {
                 "Signal Database (.dbc / .kcd) Utilities\n\
@@ -173,6 +197,8 @@ pub struct AgentRunArgs {
     pub token: Option<String>,
     pub project_id: Option<String>,
     pub project_slug: Option<String>,
+    /// `--cloud-database <name|id>`: project database to auto-sync.
+    pub cloud_database: Option<String>,
     pub device_id: Option<String>,
     pub agent_name: Option<String>,
     pub hostname: Option<String>,
@@ -203,6 +229,13 @@ pub struct AgentRunArgs {
     pub allow_plaintext: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPairArgs {
+    pub cloud_url: String,
+    pub device_name: Option<String>,
+    pub config_path: PathBuf,
+}
+
 // One-shot parse result, built once per process: the size gap between variants is irrelevant.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,6 +244,7 @@ pub enum CliCommand {
     Help(HelpTopic),
     DbcLint { path: PathBuf },
     AgentRun(AgentRunArgs),
+    AgentPair(AgentPairArgs),
     CansubSelftest(CansubSelftestArgs),
 }
 
@@ -278,7 +312,8 @@ where
 fn parse_agent_subcommand(tokens: &[String]) -> Result<CliCommand, CliError> {
     if tokens.is_empty() {
         return Err(CliError::MissingSubcommand(
-            "Missing subcommand after 'nexuscan agent'. Expected 'run' or 'version'.".to_string(),
+            "Missing subcommand after 'nexuscan agent'. Expected 'run', 'pair' or 'version'."
+                .to_string(),
         ));
     }
 
@@ -295,6 +330,7 @@ fn parse_agent_subcommand(tokens: &[String]) -> Result<CliCommand, CliError> {
             }
         }
         "run" => parse_agent_run_flags(&tokens[1..]),
+        "pair" => parse_agent_pair_flags(&tokens[1..]),
         other if other.starts_with('-') => Err(CliError::UnknownFlag {
             flag: other.to_string(),
             help_cmd: "nexuscan agent --help",
@@ -405,6 +441,10 @@ fn parse_agent_run_flags(tokens: &[String]) -> Result<CliCommand, CliError> {
             "--project-slug" => {
                 let val = take_required_value(flag_name, inline_val, tokens, &mut idx)?;
                 out.project_slug = Some(val);
+            }
+            "--cloud-database" => {
+                let val = take_required_value(flag_name, inline_val, tokens, &mut idx)?;
+                out.cloud_database = Some(val);
             }
             "--device" => {
                 let val = take_required_value(flag_name, inline_val, tokens, &mut idx)?;
@@ -541,6 +581,51 @@ fn parse_agent_run_flags(tokens: &[String]) -> Result<CliCommand, CliError> {
     }
 
     Ok(CliCommand::AgentRun(out))
+}
+
+fn parse_agent_pair_flags(tokens: &[String]) -> Result<CliCommand, CliError> {
+    let mut cloud_url = None;
+    let mut device_name = None;
+    let mut config_path = PathBuf::from("/etc/nexuscan/agent.toml");
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let raw = &tokens[idx];
+        idx += 1;
+        let (flag, inline_val) = match raw.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (raw.as_str(), None),
+        };
+        match flag {
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::AgentPair)),
+            "--cloud" => {
+                cloud_url = Some(take_required_value(flag, inline_val, tokens, &mut idx)?);
+            }
+            "--name" => {
+                device_name = Some(take_required_value(flag, inline_val, tokens, &mut idx)?);
+            }
+            "-c" | "--config" => {
+                config_path = take_required_value(flag, inline_val, tokens, &mut idx)?.into();
+            }
+            _ if raw.starts_with('-') => {
+                return Err(CliError::UnknownFlag {
+                    flag: flag.to_string(),
+                    help_cmd: "nexuscan agent pair --help",
+                });
+            }
+            _ => {
+                return Err(CliError::PositionalArgumentError(format!(
+                    "Unexpected positional argument '{raw}' in 'nexuscan agent pair'"
+                )));
+            }
+        }
+    }
+
+    Ok(CliCommand::AgentPair(AgentPairArgs {
+        cloud_url: cloud_url.ok_or_else(|| CliError::MissingFlagValue("--cloud".to_string()))?,
+        device_name,
+        config_path,
+    }))
 }
 
 fn parse_u32_flag(flag: &str, val: &str, expected: &'static str) -> Result<u32, CliError> {

@@ -1484,6 +1484,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "toml_edit 0.22.27",
  "tungstenite 0.30.0",
  "webpki-roots",
 ]

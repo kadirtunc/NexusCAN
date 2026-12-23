@@ -63,6 +63,23 @@ mod tests {
     }
 
     #[test]
+    fn pairing_state_accepts_one_approval_only() {
+        let mut state = DevicePairingState::begin("NXC-9F3A-B72C", "poll").unwrap();
+        assert!(state.complete_approval("proj", "not-a-token").is_err());
+        assert!(matches!(state, DevicePairingState::PendingApproval { .. }));
+        state
+            .complete_approval("proj", "nxc_tok_abcdef0123456789")
+            .unwrap();
+        assert!(
+            matches!(&state, DevicePairingState::Paired { project_id, .. } if project_id == "proj")
+        );
+        assert_eq!(
+            state.complete_approval("proj", "nxc_tok_abcdef0123456789"),
+            Err(PairingError::NotPending)
+        );
+    }
+
+    #[test]
     fn read_only_cloud_safety_blocks_remote_can_tx_and_arm_bus() {
         let forbidden_payloads = [
             r#"{"type":"TX","arbId":257,"data":[1,2,3,4]}"#,

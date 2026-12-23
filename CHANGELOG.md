@@ -16,16 +16,22 @@ release and the app shows this file under **Help → Changelog**.
 - **Agent: opt-in remote TX.** Start the agent with `--allow-remote-tx` (or `allow_remote_tx = true`) to let one directly connected desktop arm TX in ACK mode and send frames over `/ws/live`. TX disarms immediately when that client disconnects, goes idle, presses Panic Stop or the agent stops; the cloud can never transmit.
 - **Agent: separate ports for the browser web UI and the desktop live stream.** Set `[web] ws_bind` (or `--ws-bind <ip:port>`) to serve the desktop `/ws/live` WebSocket on its own port; `[web] bind` then serves only the browser web UI and its API.
 - **Remote agent (direct): transmit from the desktop.** On an ACK-mode remote bus you can now Arm Active Bus and send frames through the agent (agent started with `--allow-remote-tx`). An agent refusal is shown as the arm error; Panic Stop and disarm reach the agent at once; after a reconnect the bus must be armed again.
+- **Agent: pair with a code.** `nexuscan agent pair --cloud <url>` prints an `NXC-XXXX-XXXX` code; after you approve it in the cloud web app, the device token is saved to `agent.toml` (owner-only) without being shown. Your other settings and comments are kept.
+- **Agent: choose the cloud database.** Set `[cloud] database = "<name or id>"` or `--cloud-database` when a project has several databases. The agent logs which one it uses and refuses to start if the chosen one does not exist.
 
 ### Changed
 - **Agent starts in ACK mode by default** (`hw_allow_tx = true`), so a sender on a bus without another acknowledging node is no longer stuck retransmitting. Remote TX stays off (`sw_allow_tx = false`). Use `hw_allow_tx = false` (or `require_hw_listen_only = true`) for passive Listen-Only.
 - **No NexusCloud references in the app.** The start guide, the Toolpacks dialog and newly generated Simulation panels no longer mention NexusCloud, which is still in development and disabled in releases.
+- **Agent: less data on reconnect.** The agent sends its signal database to the cloud only when the cloud does not already have that exact file.
 
 ### Fixed
 - **SocketCAN agent startup.** The agent attaches to an already-up interface and uses the kernel's existing bit timing. Agent deployment, start and stop leave the link and controller mode alone. A Listen-Only request locks software TX, with strict hardware Listen-Only available for a controller that is already silent.
 - **Remote Agent TX.** An explicit `allow_remote_tx = true` lets the desktop arm TX in ACK mode even when the configuration also includes `sw_allow_tx = false`. The desktop recognizes TX permission from older agents and shows whether software TX is currently armed.
 - Use **Add LAN / VPN** or **Add Cloud** on the Connections tab to open the corresponding remote agent profile form.
 - **Correct cycle times on Linux SocketCAN.** Frames are now stamped with the kernel's receive time instead of the moment the app reads them, so on a busy or slow host (e.g. a BeagleBone agent) a 10 ms message no longer shows a cycle time of ~0.3 ms.
+
+### Security
+- **Agent: the cloud device token is no longer part of the connection URL**, so it cannot end up in proxy or access logs. It is sent only in the `Authorization` header.
 
 ### Developer
 - `scripts/hil/deploy_agent_bbb.sh` now serves the browser web UI on its own port (`WEB_PORT`, default 8081) next to the desktop `wss` port (`PORT`, default 8080), prints both addresses (`https://<ip>:<WEB_PORT>/#token=…`), and deploys in ACK mode by default (`LISTEN_ONLY=true` for passive).

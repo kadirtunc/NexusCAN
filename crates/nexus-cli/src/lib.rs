@@ -33,20 +33,23 @@ pub use cansub_selftest::{
     SelftestReport,
 };
 pub use cli::{
-    execute_dbc_lint, lint_database_bytes, parse_cli_args, parse_env_args, AgentRunArgs,
-    CliCommand, CliError, DbcLintReport, HelpTopic, CLI_VERSION,
+    execute_dbc_lint, lint_database_bytes, parse_cli_args, parse_env_args, AgentPairArgs,
+    AgentRunArgs, CliCommand, CliError, DbcLintReport, HelpTopic, CLI_VERSION,
 };
 pub use config::{
-    append_token_query_param, derive_ws_bridge_url, detect_host_os_label, detect_system_hostname,
-    parse_agent_toml_str, resolve_hal_device_id, web_bind_is_loopback, AgentSectionToml,
-    AgentTomlFile, CanSectionToml, CloudSectionToml, ConfigError, EffectiveAgentConfig,
-    WebSectionToml, WebToken, MIN_WEB_TOKEN_LEN, WEB_TOKEN_ENV,
+    derive_ws_bridge_url, detect_host_os_label, detect_system_hostname, parse_agent_toml_str,
+    resolve_hal_device_id, web_bind_is_loopback, AgentSectionToml, AgentTomlFile, CanSectionToml,
+    CloudSectionToml, ConfigError, EffectiveAgentConfig, WebSectionToml, WebToken,
+    MIN_WEB_TOKEN_LEN, WEB_TOKEN_ENV,
 };
 pub use http_client::{
     http_get_authenticated, http_get_plain, http_get_plain_with_content_type,
     sync_project_database_from_cloud, HttpClientError, SyncedCloudDatabase, CA_FILE_ENV,
 };
-pub use runner::{run_agent_until_signal, spawn_agent_runtime, RunnerError, RunningAgentHandle};
+pub use runner::{
+    execute_agent_pair, run_agent_until_signal, spawn_agent_runtime, RunnerError,
+    RunningAgentHandle,
+};
 pub use web_status::{
     build_status_router, default_web_tls_dir, load_or_create_web_tls, sha256_fingerprint,
     spawn_web_status_server, AgentLiveSnapshotDto, AgentStatusDto, SharedAgentState,
@@ -62,7 +65,7 @@ pub use ws_bridge::{
 /// so `systemd` (`RestartPreventExitStatus=78`) stops restarting a revoked edge agent.
 pub const EXIT_CODE_EX_CONFIG: u8 = 78;
 
-/// Synchronous CLI dispatcher for `version`, `help`, `dbc lint` and `cansub-selftest` commands, returning
+/// Synchronous CLI dispatcher for `version`, `help`, `agent pair`, `dbc lint` and `cansub-selftest` commands, returning
 /// `Some(exit_code)` when handled synchronously or `None` when `agent run` needs the async Tokio runtime.
 pub fn dispatch_sync_command(
     cmd: &CliCommand,
@@ -82,6 +85,7 @@ pub fn dispatch_sync_command(
         CliCommand::CansubSelftest(args) => Some(cansub_selftest::execute_cansub_selftest(
             args, stdout, stderr,
         )),
+        CliCommand::AgentPair(args) => Some(execute_agent_pair(args, stdout, stderr)),
         CliCommand::AgentRun(_) => None,
     }
 }
@@ -156,10 +160,6 @@ bind = "127.0.0.1:9090"
         );
         assert_eq!(eff.cloud_url, "http://localhost:3000");
         assert_eq!(eff.ws_bridge_url, "ws://localhost:3000/api/bridge/ws");
-        assert_eq!(
-            eff.authenticated_ws_url(),
-            "ws://localhost:3000/api/bridge/ws?token=nxc_tok_abcdef0123456789abcdef"
-        );
         assert_eq!(eff.project_id, "proj-uuid-1234");
         assert_eq!(eff.project_slug.as_deref(), Some("ev-dyno"));
         assert_eq!(eff.interface, "vcan0");
@@ -742,7 +742,6 @@ token = "nxc_tok_hwlo_test_1234567890"
     #[derive(Clone)]
     struct MockCloudServerState {
         expected_bearer: String,
-        expected_raw_token: String,
         dbc_b64: String,
         http_auth_headers: Arc<Mutex<Vec<String>>>,
         ws_auth_headers: Arc<Mutex<Vec<String>>>,
@@ -800,8 +799,12 @@ token = "nxc_tok_hwlo_test_1234567890"
             return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
         }
 
-        let _ = &st.expected_raw_token;
         ws.on_upgrade(move |socket| handle_mock_cloud_ws(socket, st))
+    }
+
+    fn schema_ack(status: &str) -> AxumWsMessage {
+        let ack = json!({ "type": "SCHEMA_ACK", "status": status, "dbcVersionId": null });
+        AxumWsMessage::Text(ack.to_string().into())
     }
 
     async fn handle_mock_cloud_ws(mut socket: WebSocket, st: MockCloudServerState) {
@@ -830,6 +833,9 @@ token = "nxc_tok_hwlo_test_1234567890"
         while let Some(Ok(msg)) = socket.recv().await {
             if let AxumWsMessage::Text(txt) = msg {
                 if let Ok(parsed) = serde_json::from_str::<Value>(&txt) {
+                    if parsed["type"] == "BRIDGE_HELLO" {
+                        let _ = socket.send(schema_ack("upload_required")).await;
+                    }
                     let _ = st.inbound_ws_tx.send(parsed);
                 }
             } else if matches!(msg, AxumWsMessage::Close(_)) {
@@ -851,7 +857,6 @@ token = "nxc_tok_hwlo_test_1234567890"
 
         let mock_state = MockCloudServerState {
             expected_bearer: expected_bearer.clone(),
-            expected_raw_token: raw_token.to_string(),
             dbc_b64,
             http_auth_headers: Arc::new(Mutex::new(Vec::new())),
             ws_auth_headers: Arc::new(Mutex::new(Vec::new())),
@@ -930,6 +935,7 @@ token = "nxc_tok_hwlo_test_1234567890"
                     match frame.get("type").and_then(Value::as_str) {
                         Some("BRIDGE_HELLO") => {
                             received_bridge_hello = true;
+                            assert_eq!(frame["deviceId"], "auto");
                         }
                         Some("BRIDGE_SCHEMA_UPDATE") => {
                             received_schema_update = true;
@@ -959,7 +965,7 @@ token = "nxc_tok_hwlo_test_1234567890"
             }
         }
 
-        // 1. Verify Authorization: Bearer header & ?token=... query fallback
+        // 1. The token travels in the Authorization header only, never in the URL
         assert_eq!(mock_state.http_auth_headers.lock().len(), 2);
         assert!(mock_state
             .http_auth_headers
@@ -970,19 +976,13 @@ token = "nxc_tok_hwlo_test_1234567890"
             mock_state.ws_auth_headers.lock().as_slice(),
             &[expected_bearer]
         );
-        assert_eq!(
-            mock_state.ws_query_tokens.lock().as_slice(),
-            &[raw_token.to_string()]
-        );
+        assert!(mock_state.ws_query_tokens.lock().is_empty());
 
-        // 2. Verify omitted device_id did NOT send BRIDGE_HELLO, while BRIDGE_SCHEMA_UPDATE & PONG arrived
-        assert!(
-            !received_bridge_hello,
-            "BRIDGE_HELLO must not be sent when device_id is None/'auto'"
-        );
+        // 2. BRIDGE_HELLO goes out with deviceId "auto"; the schema follows `upload_required`
+        assert!(received_bridge_hello);
         assert!(
             received_schema_update,
-            "BRIDGE_SCHEMA_UPDATE must be pushed after auto_sync_dbc"
+            "BRIDGE_SCHEMA_UPDATE must follow SCHEMA_ACK upload_required"
         );
         assert!(received_pong, "Agent must reply PONG to cloud PING");
         assert!(
@@ -1135,6 +1135,161 @@ token = "nxc_tok_hwlo_test_1234567890"
         assert_eq!(final_snap.security_violations_rejected, 1);
 
         cloud_server_task.abort();
+    }
+
+    /// Frame types a mock cloud receives in 4 s when it answers BRIDGE_HELLO with `ack`.
+    async fn frames_after_ack(ack: Option<&'static str>) -> Vec<Value> {
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&frames);
+        let router = Router::new().route(
+            "/api/bridge/ws",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(msg)) = socket.recv().await {
+                        let AxumWsMessage::Text(txt) = msg else {
+                            continue;
+                        };
+                        let frame: Value = serde_json::from_str(&txt).unwrap();
+                        if let (true, Some(status)) = (frame["type"] == "BRIDGE_HELLO", ack) {
+                            let _ = socket.send(schema_ack(status)).await;
+                            let _ = socket.send(schema_ack(status)).await;
+                        }
+                        sink.lock().push(frame);
+                    }
+                })
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let dbc = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/sample_vehicle.dbc"
+        );
+        let CliCommand::AgentRun(args) = parse_cli_args([
+            "agent",
+            "run",
+            "--iface",
+            "mock0",
+            "--project",
+            "proj-1",
+            "--dbc",
+            dbc,
+            "--token",
+            "nxc_tok_schema_handshake_0123",
+            "--cloud",
+            &cloud_url,
+        ])
+        .unwrap() else {
+            panic!("expected AgentRun");
+        };
+        let cfg = EffectiveAgentConfig::from_cli_and_optional_file(&args).unwrap();
+        let agent = spawn_agent_runtime(cfg).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        agent.shutdown().await;
+        server.abort();
+        let received = frames.lock().clone();
+        received
+    }
+
+    #[tokio::test]
+    async fn schema_is_sent_once_and_only_when_the_cloud_needs_it() {
+        let (known, required, silent) = tokio::join!(
+            frames_after_ack(Some("known")),
+            frames_after_ack(Some("upload_required")),
+            frames_after_ack(None),
+        );
+        let positions = |frames: &[Value], ty: &str| -> Vec<usize> {
+            (0..frames.len())
+                .filter(|&i| frames[i]["type"] == ty)
+                .collect()
+        };
+        for frames in [&known, &required, &silent] {
+            assert_eq!(positions(frames, "BRIDGE_HELLO"), [0]);
+            assert_eq!(frames[0]["schemaSha256"].as_str().map(str::len), Some(64));
+            assert!(!positions(frames, "TELEMETRY_SNAPSHOT").is_empty());
+        }
+        assert!(positions(&known, "BRIDGE_SCHEMA_UPDATE").is_empty());
+        assert_eq!(positions(&required, "BRIDGE_SCHEMA_UPDATE").len(), 1);
+        let late = positions(&silent, "BRIDGE_SCHEMA_UPDATE");
+        assert_eq!(late.len(), 1);
+        assert!(
+            positions(&silent, "TELEMETRY_SNAPSHOT")[0] < late[0],
+            "telemetry must not wait for the ACK"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_database_is_selected_by_id_or_name() {
+        let router = Router::new()
+            .route(
+                "/api/projects/p/databases",
+                get(|| async {
+                    Json(json!({ "databases": [
+                        { "id": "id-1", "name": "body.dbc" }, { "id": "id-2", "name": "bms.dbc" }
+                    ]}))
+                }),
+            )
+            .route(
+                "/api/projects/p/databases/{id}/download",
+                get(|| async { Json(json!({ "contentBase64": "QQ==" })) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let token = nexus_cloud::DeviceApiToken::parse("nxc_tok_database_select_01").unwrap();
+        for (wanted, expected) in [
+            (None, "body.dbc"),
+            (Some("id-2"), "bms.dbc"),
+            (Some("bms.dbc"), "bms.dbc"),
+        ] {
+            let db = sync_project_database_from_cloud(&cloud_url, "p", &token, wanted).await;
+            assert_eq!(db.unwrap().unwrap().file_name, expected);
+        }
+
+        // A missing selection stops the agent instead of streaming without the chosen database.
+        let CliCommand::AgentRun(args) = parse_cli_args([
+            "agent",
+            "run",
+            "--iface",
+            "mock0",
+            "--project",
+            "p",
+            "--cloud",
+            &cloud_url,
+            "--token",
+            "nxc_tok_database_select_01",
+            "--cloud-database=gone.dbc",
+        ])
+        .unwrap() else {
+            panic!("expected AgentRun");
+        };
+        let cfg = EffectiveAgentConfig::from_cli_and_optional_file(&args).unwrap();
+        let err = spawn_agent_runtime(cfg)
+            .await
+            .err()
+            .expect("must not start");
+        let text = err.to_string();
+        assert!(
+            text.contains("gone.dbc") && text.contains("'bms.dbc' (id-2)"),
+            "{text}"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn agent_pair_cli_parsing() {
+        let parsed = parse_cli_args(["agent", "pair", "--cloud=https://c", "--name", "Rig"]);
+        let CliCommand::AgentPair(args) = parsed.unwrap() else {
+            panic!("expected AgentPair");
+        };
+        assert_eq!(args.cloud_url, "https://c");
+        assert_eq!(args.device_name.as_deref(), Some("Rig"));
+        assert_eq!(args.config_path, Path::new("/etc/nexuscan/agent.toml"));
+        assert!(parse_cli_args(["agent", "pair"]).is_err());
+        assert!(parse_cli_args(["agent", "pair", "--cloud", "https://c", "--token", "x"]).is_err());
     }
 
     #[tokio::test]

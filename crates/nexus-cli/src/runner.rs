@@ -3,22 +3,29 @@
 //! WebSocket bridge supervisor, `4003` `EX_CONFIG` (`78`) termination, and clean `SIGINT` + `SIGTERM` shutdown.
 
 use std::fs;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, STANDARD_NO_PAD as BASE64_NO_PAD};
 use base64::Engine as _;
+use nexus_cloud::{redact_url, DevicePairingState, ExponentialBackoff, PairingError};
 use nexus_hal::{DriverRegistry, HalError, PipelineEngine, TelemetrySnapshotDto};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
-use crate::config::web_bind_is_loopback;
-use crate::config::EffectiveAgentConfig;
-use crate::http_client::sync_project_database_from_cloud;
+use crate::cli::{AgentPairArgs, CLI_VERSION};
+use crate::config::{
+    check_paired_config_writable, detect_host_os_label, detect_system_hostname,
+    web_bind_is_loopback, write_paired_config, ConfigError, EffectiveAgentConfig,
+};
+use crate::http_client::{http_post_json, sync_project_database_from_cloud, HttpClientError};
 use crate::web_status::{
     default_web_tls_dir, load_or_create_web_tls, spawn_web_status_server, AgentLiveSnapshotDto,
     AgentStatusDto, SharedAgentState, WebRoutes, WebServerOptions,
@@ -41,6 +48,10 @@ pub enum RunnerError {
         #[source]
         source: std::io::Error,
     },
+
+    /// The configured `[cloud] database` / `--cloud-database` does not exist.
+    #[error(transparent)]
+    CloudDatabase(HttpClientError),
 
     #[error("Failed to bind local status HTTP server on '{bind}': {source}")]
     WebBind {
@@ -529,8 +540,13 @@ pub async fn spawn_agent_runtime(
         );
         Some(LoadedEdgeDatabase::new(file_name, schema, &raw_bytes))
     } else if let (true, Some(cloud_token)) = (config.auto_sync_dbc, config.token.as_ref()) {
-        match sync_project_database_from_cloud(&config.cloud_url, &config.project_id, cloud_token)
-            .await
+        match sync_project_database_from_cloud(
+            &config.cloud_url,
+            &config.project_id,
+            cloud_token,
+            config.cloud_database.as_deref(),
+        )
+        .await
         {
             Ok(Some(synced)) => {
                 let raw_bytes = BASE64_STD
@@ -570,6 +586,11 @@ pub async fn spawn_agent_runtime(
                     config.project_id
                 );
                 None
+            }
+            Err(err @ HttpClientError::DatabaseNotFound { .. }) => {
+                engine.cmd_disconnect_all_buses();
+                let _ = fs::remove_dir_all(&temp_root_dir);
+                return Err(RunnerError::CloudDatabase(err));
             }
             Err(err) => {
                 eprintln!("[INFO] Cloud DBC auto-sync skipped ({err}); streaming raw CAN frames.");
@@ -759,6 +780,169 @@ fn resolve_running_link(
     Ok((config, None))
 }
 
+const PAIR_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const PAIR_POLL_MAX_BACKOFF_MS: u64 = 15_000;
+
+/// Never carries the device or poll token.
+#[derive(Debug, Error)]
+enum PairError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Http(#[from] HttpClientError),
+    #[error(transparent)]
+    Pairing(#[from] PairingError),
+    #[error("The cloud approved the pairing without a token or project; pair again")]
+    IncompleteApproval,
+    #[error("Pairing code expired before it was approved; run 'nexuscan agent pair' again")]
+    Expired,
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairInitResponse {
+    pairing_code: String,
+    poll_token: String,
+    expires_in_sec: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PairPollStatus {
+    Pending,
+    Approved,
+    Expired,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairPollResponse {
+    status: PairPollStatus,
+    token_once: Option<String>,
+    project_id: Option<String>,
+}
+
+/// `nexuscan agent pair`: returns the process exit code.
+pub fn execute_agent_pair(
+    args: &AgentPairArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(PairError::from)
+        .and_then(|rt| rt.block_on(pair_with_cloud(args, PAIR_POLL_INTERVAL, stdout, stderr)));
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            let _ = writeln!(stderr, "Pairing failed: {err}");
+            1
+        }
+    }
+}
+
+async fn pair_with_cloud(
+    args: &AgentPairArgs,
+    poll_interval: Duration,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<(), PairError> {
+    let cloud_url = args.cloud_url.trim().trim_end_matches('/');
+    check_paired_config_writable(&args.config_path, cloud_url)?;
+
+    let hostname = detect_system_hostname();
+    let request = serde_json::json!({
+        "deviceName": args.device_name.clone().unwrap_or_else(|| format!("Headless Agent ({hostname})")),
+        "hostname": hostname,
+        "hostOs": detect_host_os_label(),
+        "nexusCanVersion": CLI_VERSION,
+        "adapterSummary": "Headless CAN/CAN-FD agent",
+    });
+    let init: PairInitResponse = pair_post(cloud_url, "request", &request).await?;
+    let deadline = Instant::now() + Duration::from_secs(init.expires_in_sec.into());
+    let mut state = DevicePairingState::begin(&init.pairing_code, init.poll_token)?;
+    if let DevicePairingState::PendingApproval { pairing_code, .. } = &state {
+        writeln!(stdout, "Pairing code: {pairing_code}")?;
+        writeln!(
+            stdout,
+            "Approve it at {} within {} s. Waiting ...",
+            redact_url(cloud_url),
+            init.expires_in_sec
+        )?;
+        stdout.flush()?;
+    }
+
+    let base_ms = u64::try_from(poll_interval.as_millis()).unwrap_or(u64::MAX);
+    let mut backoff = ExponentialBackoff::new(base_ms.saturating_mul(2), PAIR_POLL_MAX_BACKOFF_MS);
+    let mut delay = poll_interval;
+    while let DevicePairingState::PendingApproval { poll_token, .. } = &state {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            state.mark_expired();
+            break;
+        }
+        tokio::time::sleep(delay.min(remaining)).await;
+
+        let body = serde_json::json!({ "pollToken": poll_token });
+        match pair_post::<PairPollResponse>(cloud_url, "poll", &body).await {
+            Ok(poll) => {
+                backoff.reset();
+                delay = poll_interval;
+                match poll.status {
+                    PairPollStatus::Pending => {}
+                    PairPollStatus::Expired => state.mark_expired(),
+                    PairPollStatus::Approved => {
+                        let (Some(project_id), Some(token)) = (poll.project_id, poll.token_once)
+                        else {
+                            return Err(PairError::IncompleteApproval);
+                        };
+                        state.complete_approval(project_id, token)?;
+                    }
+                }
+            }
+            Err(
+                err @ (HttpClientError::Timeout
+                | HttpClientError::Io(_)
+                | HttpClientError::MalformedResponse(_)
+                | HttpClientError::HttpStatus {
+                    status: 429 | 500..=599,
+                    ..
+                }),
+            ) => {
+                delay = backoff.next_delay();
+                let _ = writeln!(stderr, "[WARN] {err}; retrying in {} s", delay.as_secs());
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let DevicePairingState::Paired { project_id, token } = state else {
+        return Err(PairError::Expired);
+    };
+    write_paired_config(&args.config_path, cloud_url, &project_id, &token)?;
+    let path = args.config_path.display();
+    writeln!(stdout, "Paired with project {project_id}. Saved to {path}.")?;
+    writeln!(
+        stdout,
+        "Start the agent: nexuscan agent run --config {path}"
+    )?;
+    Ok(())
+}
+
+async fn pair_post<T: DeserializeOwned>(
+    cloud_url: &str,
+    step: &str,
+    body: &serde_json::Value,
+) -> Result<T, HttpClientError> {
+    let bytes = http_post_json(&format!("{cloud_url}/api/bridge/pair/{step}"), body).await?;
+    // serde errors can quote the response, which carries the tokens.
+    serde_json::from_slice(&bytes)
+        .map_err(|_| HttpClientError::MalformedResponse(format!("unexpected pair/{step} reply")))
+}
+
 /// Runs the headless field telemetry agent until `SIGINT` (`Ctrl+C`), `SIGTERM`, or permanent
 /// `4003` token revocation occurs, performing deterministic graceful hardware & server cleanup.
 pub async fn run_agent_until_signal(config: EffectiveAgentConfig) -> Result<(), RunnerError> {
@@ -822,7 +1006,8 @@ async fn wait_for_os_termination_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::RemoteTxFrame;
+    use super::*;
+    use std::collections::VecDeque;
 
     fn f(arb_id: u32, is_extended: bool, is_fd: bool, is_brs: bool, len: usize) -> RemoteTxFrame {
         RemoteTxFrame {
@@ -859,5 +1044,156 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    const OLD_TOML: &str = r#"# bench 3
+[agent]
+name = "Bench" # keep me
+device_id = "dev-old"
+
+[cloud]
+# rotated by IT
+url = "https://old.example" # previous
+ws_bridge_url = "wss://old.example/api/bridge/ws"
+token = "nxc_tok_old_old_old_old"
+database = "bms.dbc"
+
+[can]
+interface = "vcan0" # lab
+"#;
+    const NEW_TOKEN: &str = "nxc_tok_pairing_test_0123456789";
+
+    /// Runs `agent pair` against a mock cloud that answers the polls with `replies`, then `pending`.
+    async fn pair_against(
+        dir: &std::path::Path,
+        expires_in_sec: u32,
+        replies: Vec<(u16, serde_json::Value)>,
+    ) -> (Result<(), PairError>, String) {
+        use axum::{extract::Json, http::StatusCode, routing::post, Router};
+        use serde_json::{json, Value};
+
+        let replies = Arc::new(parking_lot::Mutex::new(VecDeque::from(replies)));
+        let router = Router::new()
+            .route(
+                "/api/bridge/pair/request",
+                post(move |Json(body): Json<Value>| async move {
+                    assert_eq!(body["deviceName"], "Bench rig");
+                    let init = json!({
+                        "pairingCode": "NXC-AB12-CD34", "pollToken": "poll-secret-1",
+                        "expiresAt": "2026-12-24T00:00:00Z", "expiresInSec": expires_in_sec,
+                    });
+                    (StatusCode::CREATED, Json(init))
+                }),
+            )
+            .route(
+                "/api/bridge/pair/poll",
+                post(move |Json(body): Json<Value>| async move {
+                    assert_eq!(body["pollToken"], "poll-secret-1");
+                    let pending = json!({ "status": "pending", "tokenOnce": null, "device": null, "projectId": null });
+                    let (code, reply) = replies.lock().pop_front().unwrap_or((200, pending));
+                    (StatusCode::from_u16(code).unwrap(), Json(reply))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let args = AgentPairArgs {
+            cloud_url,
+            device_name: Some("Bench rig".to_string()),
+            config_path: dir.join("agent.toml"),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let res = pair_with_cloud(&args, Duration::from_millis(20), &mut out, &mut err).await;
+        server.abort();
+        out.extend(err);
+        if let Err(e) = &res {
+            out.extend(e.to_string().into_bytes());
+        }
+        let output = String::from_utf8(out).unwrap();
+        assert!(
+            !output.contains("nxc_tok_") && !output.contains("poll-secret"),
+            "{output}"
+        );
+        (res, output)
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nexuscan-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn pairing_survives_429_and_updates_only_the_cloud_credentials() {
+        let dir = temp_dir("pair-ok");
+        let path = dir.join("agent.toml");
+        fs::write(&path, OLD_TOML).unwrap();
+        let approved = serde_json::json!({
+            "status": "approved", "tokenOnce": NEW_TOKEN, "device": null, "projectId": "proj-1",
+        });
+        let replies = vec![(429, serde_json::json!({})), (200, approved)];
+        let (res, output) = pair_against(&dir, 30, replies).await;
+        res.unwrap();
+        assert!(
+            output.contains("NXC-AB12-CD34") && output.contains("429"),
+            "{output}"
+        );
+
+        let text = fs::read_to_string(&path).unwrap();
+        let url = text
+            .lines()
+            .find_map(|l| l.strip_prefix("url = \"")?.strip_suffix("\" # previous"))
+            .expect("url line keeps its comment");
+        assert!(
+            url.starts_with("http://127.0.0.1:") && !url.ends_with('/'),
+            "{url}"
+        );
+        let expected = OLD_TOML
+            .replace("dev-old", "auto")
+            .replace("https://old.example\" #", &format!("{url}\" #"))
+            .replace("ws_bridge_url = \"wss://old.example/api/bridge/ws\"\n", "")
+            .replace("nxc_tok_old_old_old_old", NEW_TOKEN)
+            .replace("\"bms.dbc\"\n", "\"bms.dbc\"\nproject_id = \"proj-1\"\n");
+        assert_eq!(text, expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pairing_expiry_and_rejection_leave_the_config_untouched() {
+        let dir = temp_dir("pair-fail");
+        let path = dir.join("agent.toml");
+        fs::write(&path, OLD_TOML).unwrap();
+
+        let (res, _) = pair_against(&dir, 1, vec![]).await;
+        assert!(matches!(res, Err(PairError::Expired)), "{res:?}");
+        let expired = serde_json::json!({ "status": "expired", "tokenOnce": null, "device": null, "projectId": null });
+        let (res, _) = pair_against(&dir, 30, vec![(200, expired)]).await;
+        assert!(matches!(res, Err(PairError::Expired)), "{res:?}");
+        let (res, _) = pair_against(&dir, 30, vec![(400, serde_json::json!({}))]).await;
+        assert!(matches!(res, Err(PairError::Http(_))), "{res:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), OLD_TOML);
+
+        // A broken file is refused before a code is requested, without quoting the token line.
+        fs::write(&path, "[cloud]\ntoken = \"nxc_tok_broken_broken\n").unwrap();
+        let (res, output) = pair_against(&dir, 30, vec![]).await;
+        assert!(
+            matches!(res, Err(PairError::Config(_))) && !output.contains("NXC-"),
+            "{output}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

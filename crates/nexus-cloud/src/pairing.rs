@@ -16,11 +16,8 @@ pub enum PairingError {
     #[error("Device API token must start with 'nxc_tok_' and have at least 16 characters")]
     InvalidDeviceTokenFormat,
 
-    #[error("Invalid pairing state transition from {from} via {event}")]
-    InvalidTransition {
-        from: &'static str,
-        event: &'static str,
-    },
+    #[error("Pairing is not waiting for approval")]
+    NotPending,
 }
 
 /// Validated `NXC-XXXX-XXXX` 8-character short-lived device pairing code.
@@ -120,80 +117,43 @@ impl fmt::Display for DeviceApiToken {
     }
 }
 
-/// Lifecycle state of the desktop device pairing workflow.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Lifecycle of one `pair/request` -> `pair/poll` round. No `Debug`: the poll token is a secret.
 pub enum DevicePairingState {
-    Unpaired,
     PendingApproval {
         pairing_code: PairingCode,
         poll_token: String,
-        expires_in_sec: u32,
     },
     Paired {
-        device_id: String,
         project_id: String,
         token: DeviceApiToken,
     },
     Expired,
-    Revoked {
-        reason: String,
-    },
 }
 
 impl DevicePairingState {
-    pub fn begin_pairing(
-        &mut self,
-        raw_code: &str,
-        poll_token: impl Into<String>,
-        expires_in_sec: u32,
-    ) -> Result<PairingCode, PairingError> {
-        let code = PairingCode::parse(raw_code)?;
-        *self = Self::PendingApproval {
-            pairing_code: code.clone(),
+    pub fn begin(raw_code: &str, poll_token: impl Into<String>) -> Result<Self, PairingError> {
+        Ok(Self::PendingApproval {
+            pairing_code: PairingCode::parse(raw_code)?,
             poll_token: poll_token.into(),
-            expires_in_sec,
-        };
-        Ok(code)
+        })
     }
 
     pub fn complete_approval(
         &mut self,
-        device_id: impl Into<String>,
         project_id: impl Into<String>,
         raw_token: impl Into<String>,
     ) -> Result<(), PairingError> {
-        if !matches!(self, Self::PendingApproval { .. } | Self::Unpaired) {
-            return Err(PairingError::InvalidTransition {
-                from: self.state_name(),
-                event: "complete_approval",
-            });
+        if !matches!(self, Self::PendingApproval { .. }) {
+            return Err(PairingError::NotPending);
         }
-        let token = DeviceApiToken::parse(raw_token)?;
         *self = Self::Paired {
-            device_id: device_id.into(),
             project_id: project_id.into(),
-            token,
+            token: DeviceApiToken::parse(raw_token)?,
         };
         Ok(())
     }
 
     pub fn mark_expired(&mut self) {
         *self = Self::Expired;
-    }
-
-    pub fn mark_revoked(&mut self, reason: impl Into<String>) {
-        *self = Self::Revoked {
-            reason: reason.into(),
-        };
-    }
-
-    pub fn state_name(&self) -> &'static str {
-        match self {
-            Self::Unpaired => "Unpaired",
-            Self::PendingApproval { .. } => "PendingApproval",
-            Self::Paired { .. } => "Paired",
-            Self::Expired => "Expired",
-            Self::Revoked { .. } => "Revoked",
-        }
     }
 }

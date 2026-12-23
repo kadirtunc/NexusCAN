@@ -1,5 +1,5 @@
-//! Lightweight async HTTP/1.1 `GET` client (plaintext to loopback, otherwise TLS via `tokio-rustls`)
-//! for `auto_sync_dbc` database downloads from `NexusCANCloud`. Also hosts the shared
+//! Lightweight async HTTP/1.1 client (plaintext to loopback, otherwise TLS via `tokio-rustls`)
+//! for `auto_sync_dbc` database downloads and `agent pair` against `NexusCANCloud`. Also hosts the shared
 //! [`connect_cloud_stream`] used by the `ws_bridge` WebSocket client (Faz 6 WP-1).
 
 use std::path::Path;
@@ -45,6 +45,9 @@ pub enum HttpClientError {
 
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
+
+    #[error("Cloud database '{wanted}' not found in this project (available: {available})")]
+    DatabaseNotFound { wanted: String, available: String },
 }
 
 #[derive(Clone, Debug)]
@@ -81,26 +84,50 @@ struct DatabaseDownloadResponse {
 }
 
 /// Queries `NexusCANCloud` for the project's active database list and downloads
-/// the primary `.dbc` / `.kcd` file (`?format=json`) if one exists.
+/// one `.dbc` / `.kcd` file (`?format=json`): the one whose id or name is `wanted`, else the first.
 pub async fn sync_project_database_from_cloud(
     cloud_url: &str,
     project_id: &str,
     token: &DeviceApiToken,
+    wanted: Option<&str>,
 ) -> Result<Option<SyncedCloudDatabase>, HttpClientError> {
     let base = cloud_url.trim().trim_end_matches('/');
     let list_url = format!("{base}/api/projects/{project_id}/databases");
     let list_bytes = http_get_authenticated(&list_url, token).await?;
     let list_resp: ProjectDatabasesResponse = serde_json::from_slice(&list_bytes)?;
 
-    let Some(first_db) = list_resp
-        .databases
-        .into_iter()
-        .find(|d| !d.id.trim().is_empty())
-    else {
-        return Ok(None);
+    let mut databases = list_resp.databases;
+    databases.retain(|d| !d.id.trim().is_empty());
+    let names = |dbs: &[CloudDatabaseItem]| {
+        let labels: Vec<String> = dbs
+            .iter()
+            .map(|d| format!("'{}' ({})", d.name.trim(), d.id.trim()))
+            .collect();
+        labels.join(", ")
     };
+    let index = match wanted {
+        Some(w) => databases
+            .iter()
+            .position(|d| d.id.trim() == w)
+            .or_else(|| databases.iter().position(|d| d.name.trim() == w))
+            .ok_or_else(|| HttpClientError::DatabaseNotFound {
+                wanted: w.to_string(),
+                available: names(&databases),
+            })?,
+        None if databases.is_empty() => return Ok(None),
+        None => 0,
+    };
+    let selected = databases.remove(index);
+    if !databases.is_empty() {
+        eprintln!(
+            "[INFO] Using cloud database '{}' ({}); not used: {}. Select one with --cloud-database or [cloud] database.",
+            selected.name.trim(),
+            selected.id.trim(),
+            names(&databases)
+        );
+    }
 
-    let db_id = first_db.id.trim().to_string();
+    let db_id = selected.id.trim().to_string();
     let dl_url = format!("{base}/api/projects/{project_id}/databases/{db_id}/download?format=json");
     let dl_bytes = http_get_authenticated(&dl_url, token).await?;
     let dl_resp: DatabaseDownloadResponse = serde_json::from_slice(&dl_bytes)?;
@@ -117,8 +144,8 @@ pub async fn sync_project_database_from_cloud(
 
     let file_name = if !dl_resp.file_name.trim().is_empty() {
         dl_resp.file_name.trim().to_string()
-    } else if !first_db.name.trim().is_empty() {
-        let n = first_db.name.trim();
+    } else if !selected.name.trim().is_empty() {
+        let n = selected.name.trim();
         if n.ends_with(".dbc") || n.ends_with(".kcd") {
             n.to_string()
         } else {
@@ -156,16 +183,33 @@ pub async fn http_get_plain(url: &str) -> Result<(u16, Vec<u8>), HttpClientError
 pub async fn http_get_plain_with_content_type(
     url: &str,
 ) -> Result<(u16, String, Vec<u8>), HttpClientError> {
-    tokio::time::timeout(HTTP_REQUEST_TIMEOUT, http_get_raw_response(url, None))
+    tokio::time::timeout(HTTP_REQUEST_TIMEOUT, http_raw_response(url, None, None))
         .await
         .map_err(|_| HttpClientError::Timeout)?
+}
+
+/// Performs an unauthenticated JSON `POST`; a non-2xx status is [`HttpClientError::HttpStatus`].
+pub(crate) async fn http_post_json(
+    url: &str,
+    body: &serde_json::Value,
+) -> Result<Vec<u8>, HttpClientError> {
+    let body = body.to_string();
+    let request = http_raw_response(url, None, Some(&body));
+    let (status, _ct, body) = tokio::time::timeout(HTTP_REQUEST_TIMEOUT, request)
+        .await
+        .map_err(|_| HttpClientError::Timeout)??;
+    ensure_success(status, body)
 }
 
 async fn http_get_inner(
     url: &str,
     token: Option<&DeviceApiToken>,
 ) -> Result<Vec<u8>, HttpClientError> {
-    let (status, _ct, body) = http_get_raw_response(url, token).await?;
+    let (status, _ct, body) = http_raw_response(url, token, None).await?;
+    ensure_success(status, body)
+}
+
+fn ensure_success(status: u16, body: Vec<u8>) -> Result<Vec<u8>, HttpClientError> {
     if !(200..=299).contains(&status) {
         let preview = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
         return Err(HttpClientError::HttpStatus {
@@ -327,9 +371,11 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, HttpClientError> {
     })
 }
 
-async fn http_get_raw_response(
+/// `GET`, or `POST` when `json_body` is given.
+async fn http_raw_response(
     url: &str,
     token: Option<&DeviceApiToken>,
+    json_body: Option<&str>,
 ) -> Result<(u16, String, Vec<u8>), HttpClientError> {
     let parsed = parse_http_url(url)?;
     let mut stream = connect_cloud_stream(&parsed.connect_host, parsed.port, parsed.tls).await?;
@@ -339,14 +385,25 @@ async fn http_get_raw_response(
         None => String::new(),
     };
 
+    let method = if json_body.is_some() { "POST" } else { "GET" };
+    let body_headers = match json_body {
+        Some(b) => format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            b.len()
+        ),
+        None => String::new(),
+    };
+
     let req = format!(
-        "GET {} HTTP/1.1\r\n\
+        "{method} {} HTTP/1.1\r\n\
          Host: {}\r\n\
          Accept: application/json, text/html;q=0.9, */*;q=0.8\r\n\
          User-Agent: nexuscan-cli/0.1.0-cli\r\n\
-         {}\
-         Connection: close\r\n\r\n",
-        parsed.path_and_query, parsed.host_header, auth_line
+         {auth_line}{body_headers}\
+         Connection: close\r\n\r\n{}",
+        parsed.path_and_query,
+        parsed.host_header,
+        json_body.unwrap_or_default()
     );
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;

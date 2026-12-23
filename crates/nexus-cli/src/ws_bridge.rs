@@ -32,6 +32,8 @@ pub const MAX_CHRONOLOGICAL_ACCUM: usize = 320;
 pub const MAX_CHRONOLOGICAL_ACCUM_COMPLETE: usize = 16_384;
 pub const DEFAULT_BACKOFF_BASE_MS: u64 = 1_000;
 pub const DEFAULT_BACKOFF_MAX_MS: u64 = 15_000;
+/// WP-4: without a `SCHEMA_ACK` within this window the schema is sent anyway.
+const SCHEMA_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// WP-3: a frame write that cannot drain within this window means a dead / half-open link.
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -831,7 +833,7 @@ pub async fn run_ws_bridge_supervisor(
         // Cloud bridge disabled (web-only agent): nothing to supervise.
         return WsSupervisorOutcome::Shutdown;
     };
-    let connect_url = config.authenticated_ws_url();
+    let connect_url = config.ws_bridge_url.clone();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -948,32 +950,23 @@ async fn run_single_ws_session(
     shared_state: &Arc<SharedAgentState>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<SessionExitReason, WsBridgeError> {
-    // 1. Conditional Plane-1 BRIDGE_HELLO:
-    // ONLY send BRIDGE_HELLO when an explicit `device_id` (non-empty and != "auto") is configured!
-    if let Some(explicit_dev_id) = config.explicit_device_id() {
-        let hello = BridgeHelloFrame::new(
-            explicit_dev_id,
-            &config.project_id,
-            CLI_VERSION,
-            detect_host_os_label(),
-            BridgeTargetHz::Hz20,
-            loaded_db.map(|d| d.schema_sha256.clone()),
-            loaded_db.map(|d| d.db_name.clone()),
-        );
-        let hello_json = serde_json::to_string(&hello)?;
-        ws.send_text(&hello_json).await?;
-    }
+    // Plane-1 handshake: the schema follows only if the cloud does not know its SHA-256.
+    let hello = BridgeHelloFrame::new(
+        config.explicit_device_id().unwrap_or("auto"),
+        &config.project_id,
+        CLI_VERSION,
+        detect_host_os_label(),
+        BridgeTargetHz::Hz20,
+        loaded_db.map(|d| d.schema_sha256.clone()),
+        loaded_db.map(|d| d.db_name.clone()),
+    );
+    ws.send_text(&serde_json::to_string(&hello)?).await?;
 
-    // 2. Immediate Plane-1 Schema Push (`BRIDGE_SCHEMA_UPDATE`) if a DBC/KCD is active
-    if let Some(db) = loaded_db {
-        let schema_msg = OutboundSchemaUpdateEnvelope {
-            msg_type: "BRIDGE_SCHEMA_UPDATE",
-            active_db_name: &db.db_name,
-            schema: &db.schema,
-        };
-        let schema_json = serde_json::to_string(&schema_msg)?;
-        ws.send_text(&schema_json).await?;
-    }
+    // The database still to be sent on this connection, at most once.
+    let mut unsent_db = loaded_db;
+    let mut awaiting_ack = true;
+    let ack_timeout = tokio::time::sleep(SCHEMA_ACK_TIMEOUT);
+    tokio::pin!(ack_timeout);
 
     let mut decimator = CadenceDecimator::new(BridgeTargetHz::Hz20);
     let mut chrono_accum = ChronoAccumulator::new();
@@ -1002,7 +995,7 @@ async fn run_single_ws_session(
                 match ws_ev {
                     WsRecvEvent::Ping(payload) => ws.send_masked_frame(0x0A, &payload).await?,
                     WsRecvEvent::Text(raw_text) => {
-                        handle_inbound_text_frame(
+                        let ack = handle_inbound_text_frame(
                             &raw_text,
                             ws,
                             &mut decimator,
@@ -1011,6 +1004,10 @@ async fn run_single_ws_session(
                             shared_state,
                         )
                         .await?;
+                        awaiting_ack &= ack.is_none();
+                        if ack == Some(SchemaAckStatus::UploadRequired) {
+                            send_schema_once(ws, &mut unsent_db).await?;
+                        }
                     }
                     WsRecvEvent::Closed {
                         code: Some(code @ (4001 | 4003)),
@@ -1035,6 +1032,11 @@ async fn run_single_ws_session(
                         return Ok(SessionExitReason::DisconnectedRetry);
                     }
                 }
+            }
+
+            () = &mut ack_timeout, if awaiting_ack => {
+                awaiting_ack = false;
+                send_schema_once(ws, &mut unsent_db).await?;
             }
 
             _ = ping_interval.tick() => {
@@ -1091,6 +1093,22 @@ async fn run_single_ws_session(
     }
 }
 
+async fn send_schema_once(
+    ws: &mut BufferedWsClient,
+    unsent_db: &mut Option<&LoadedEdgeDatabase>,
+) -> Result<(), WsBridgeError> {
+    let Some(db) = unsent_db.take() else {
+        return Ok(());
+    };
+    let update = OutboundSchemaUpdateEnvelope {
+        msg_type: "BRIDGE_SCHEMA_UPDATE",
+        active_db_name: &db.db_name,
+        schema: &db.schema,
+    };
+    ws.send_text(&serde_json::to_string(&update)?).await
+}
+
+/// Applies one cloud frame; returns the status of a `SCHEMA_ACK`.
 async fn handle_inbound_text_frame(
     raw_text: &str,
     ws: &mut BufferedWsClient,
@@ -1098,7 +1116,7 @@ async fn handle_inbound_text_frame(
     chrono: &mut ChronoAccumulator,
     last_rtt_ms: &mut u64,
     shared_state: &Arc<SharedAgentState>,
-) -> Result<(), WsBridgeError> {
+) -> Result<Option<SchemaAckStatus>, WsBridgeError> {
     match parse_inbound_cloud_message(raw_text) {
         Ok(InboundCloudMessage::RateControl(rc)) => {
             decimator.set_target_hz(rc.target_hz);
@@ -1137,13 +1155,14 @@ async fn handle_inbound_text_frame(
             shared_state.write_metrics(|m| {
                 m.last_schema_ack_status = Some(label.to_string());
             });
+            return Ok(Some(ack.status));
         }
         Ok(InboundCloudMessage::BridgeError { code, message }) => {
             eprintln!("[WARN] Cloud bridge error [{code}]: {message}");
         }
         Err(err) => reject_inbound_cloud_error(err, shared_state),
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Counts forbidden actuation commands (incl. `SET_BUS_MODE`) in `security_violations_rejected`.
@@ -1225,6 +1244,148 @@ mod wp10_url_tests {
             let msg = err.to_string();
             assert!(matches!(err, WsBridgeError::InvalidWsUrl(_)), "{msg}");
             assert!(!msg.contains("nxc_tok_secret"), "token leaked: {msg}");
+        }
+    }
+}
+
+/// Wire parity with NexusCANCloud (WP-12): its QA validates the same files with Zod.
+#[cfg(test)]
+mod wire_fixture_tests {
+    use super::*;
+    use serde_json::{json, to_value, Value};
+
+    const DBC: &str = r#"VERSION ""
+BU_: BMS
+BO_ 256 Pack: 8 BMS
+ SG_ Page M : 0|8@1+ (1,0) [0|1] "" BMS
+ SG_ Voltage m0 : 8|16@1+ (0.1,0) [0|1000] "V" BMS
+ SG_ Current m1 : 8|16@1- (0.1,0) [-500|500] "A" BMS
+VAL_ 256 Page 0 "Volt" 1 "Amp" ;
+"#;
+
+    fn snapshot() -> TelemetrySnapshotDto {
+        let frame = |ts: u64, page: i64, signals: Value| {
+            json!({
+                "busId": 0, "messageKey": "std:0x100", "arbId": 256, "isExtended": false,
+                "isFd": true, "isBrs": true, "isTx": false, "hasHwTimestamp": true, "dlc": 8,
+                "rawBytes": [page, 16, 14, 0, 0, 0, 0, 0], "changedBytesLo": 6, "changedBytesHi": 0,
+                "lastTimestampUs": ts, "cycleMs": 10.0, "frequencyHz": 100.0,
+                "cycleHealth": "nominal", "rxCount": 21, "activeMuxSwitches": { "Page": page },
+                "signals": signals,
+            })
+        };
+        let signal = |id: u32, raw: i64, phys: f64| {
+            json!({
+                "signalId": id, "rawInt": raw, "physicalValue": phys, "activeInLastFrame": true,
+                "outOfRange": false, "ageMs": 5,
+            })
+        };
+        serde_json::from_value(json!({
+            "seq": 7, "timestampUs": 250_000, "fpsRx": 100.0, "fpsTx": 0.0,
+            "estimatedBusLoadPct": 12.5, "totalFramesRx": 42, "totalFramesTx": 0,
+            "totalFramesErr": 1, "droppedFrames": 0, "activeIdsCount": 1,
+            "decodedSignalsCount": 3, "txPanicLatched": false,
+            "buses": [{
+                "busId": 0, "deviceId": "socketcan:can0", "channelName": "can0",
+                "connected": true, "listenOnly": false, "txArmed": false, "busState": "active",
+                "txErrorCount": 0, "rxErrorCount": 0,
+            }],
+            "frames": [
+                frame(230_000, 0, json!([signal(0, 0, 0.0), signal(1, 3600, 360.0)])),
+                frame(240_000, 1, json!([signal(0, 1, 1.0), signal(2, -125, -12.5)])),
+            ],
+            "recentChronological": [],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn outbound_frames_match_the_shared_fixtures() {
+        let chrono = |arb_id: u32, is_error: bool| ChronologicalFrameWireDto {
+            timestamp_us: 240_000,
+            bus_id: 0,
+            message_key: format!("std:0x{arb_id:X}"),
+            arb_id,
+            is_extended: false,
+            is_fd: !is_error,
+            is_brs: !is_error,
+            is_tx: false,
+            is_error,
+            dlc: 2,
+            raw_bytes: vec![1, 16],
+        };
+        let mut frame =
+            coalesce_and_convert_snapshot(&snapshot(), vec![chrono(256, false), chrono(4, true)]);
+        frame.chrono_seq_start = Some(41);
+        frame.chrono_truncated = Some(false);
+
+        let (_, schema) = nexus_netdb::parse_and_compile(
+            DBC.as_bytes(),
+            Some("pack.dbc"),
+            &nexus_netdb::ParseOptions::default(),
+        )
+        .unwrap();
+        let hello = |sha: Option<String>, db: Option<String>| {
+            to_value(BridgeHelloFrame::new(
+                "auto",
+                "proj-1",
+                CLI_VERSION,
+                "linux (x86_64)",
+                BridgeTargetHz::Hz20,
+                sha,
+                db,
+            ))
+        };
+        let produced = [
+            (
+                "bridge_hello",
+                hello(
+                    Some(sha256_hex(DBC.as_bytes())),
+                    Some("pack.dbc".to_string()),
+                ),
+            ),
+            ("bridge_hello_no_database", hello(None, None)),
+            (
+                "bridge_schema_update",
+                to_value(OutboundSchemaUpdateEnvelope {
+                    msg_type: "BRIDGE_SCHEMA_UPDATE",
+                    active_db_name: "pack.dbc",
+                    schema: &schema,
+                }),
+            ),
+            (
+                "telemetry_snapshot",
+                to_value(OutboundTelemetrySnapshotEnvelope {
+                    msg_type: "TELEMETRY_SNAPSHOT",
+                    snapshot: &frame,
+                }),
+            ),
+            (
+                "ping",
+                to_value(OutboundPingEnvelope {
+                    msg_type: "PING",
+                    timestamp_ms: 1_700_000_000_123,
+                    latency_ms: 12,
+                }),
+            ),
+            (
+                "pong",
+                to_value(OutboundPongEnvelope {
+                    msg_type: "PONG",
+                    timestamp_ms: 1_700_000_000_123,
+                }),
+            ),
+        ];
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../nexus-cloud/tests/fixtures/bridge-wire"
+        );
+        for (name, value) in produced {
+            let expected = json!({ "direction": "outbound", "frame": value.unwrap() });
+            let path = format!("{dir}/outbound_{name}.json");
+            let file: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(file, expected, "{path}");
         }
     }
 }

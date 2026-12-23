@@ -2,6 +2,7 @@
 //! resolver (`resolve_hal_device_id`), and `listen_only` (default `true`, ACK mode opt-in) resolution.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use nexus_cloud::{DeviceApiToken, PairingError};
@@ -52,6 +53,10 @@ pub enum ConfigError {
 
     #[error("Refusing to start: {0}")]
     InsecureWebBind(String),
+
+    /// `detail` never quotes file content (it holds the device token).
+    #[error("Cannot update configuration file '{path}': {detail}")]
+    Update { path: String, detail: String },
 
     #[error("Contradictory configuration: {0}")]
     Contradictory(&'static str),
@@ -133,6 +138,8 @@ pub struct CloudSectionToml {
     pub project_id: Option<String>,
     pub project_slug: Option<String>,
     pub token: Option<String>,
+    /// Name or id of the project database to auto-sync (absent = the first one).
+    pub database: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +194,126 @@ pub fn parse_agent_toml_str(raw_toml: &str) -> Result<AgentTomlFile, ConfigError
     Ok(toml::from_str::<AgentTomlFile>(raw_toml)?)
 }
 
+/// Fails before a pairing code is requested if the one-time token could not be stored afterwards.
+pub(crate) fn check_paired_config_writable(
+    path: &Path,
+    cloud_url: &str,
+) -> Result<(), ConfigError> {
+    render_paired_toml(path, cloud_url, "", "")?;
+    let (tmp, _file) =
+        create_private_tmp(&symlink_target(path)).map_err(|e| update_error(path, e))?;
+    fs::remove_file(tmp).map_err(|e| update_error(path, e))
+}
+
+/// Atomically stores the paired `[cloud] url / project_id / token` in `path` (0600 on unix),
+/// keeping all other keys and comments.
+pub(crate) fn write_paired_config(
+    path: &Path,
+    cloud_url: &str,
+    project_id: &str,
+    token: &DeviceApiToken,
+) -> Result<(), ConfigError> {
+    let text = render_paired_toml(path, cloud_url, project_id, token.expose_secret())?;
+    let target = symlink_target(path);
+    let (tmp, mut file) = create_private_tmp(&target).map_err(|e| update_error(path, e))?;
+    let stored = (|| {
+        file.write_all(text.as_bytes())?;
+        // The agent service may run as the file's owner, not as the user who pairs.
+        #[cfg(unix)]
+        if let Ok(old) = fs::metadata(&target) {
+            use std::os::unix::fs::MetadataExt;
+            std::os::unix::fs::fchown(&file, Some(old.uid()), Some(old.gid()))?;
+        }
+        file.sync_all()?;
+        fs::rename(&tmp, &target)
+    })();
+    stored.map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        update_error(path, e)
+    })
+}
+
+/// The file to replace: what a symlink points to, not the link itself.
+fn symlink_target(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn update_error(path: &Path, detail: impl ToString) -> ConfigError {
+    ConfigError::Update {
+        path: path.display().to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+/// Creates a new owner-only file next to `target`, so that the final rename is atomic.
+fn create_private_tmp(target: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(target.file_name().unwrap_or_default());
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = target.with_file_name(name);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts.open(&tmp)?;
+    Ok((tmp, file))
+}
+
+fn render_paired_toml(
+    path: &Path,
+    cloud_url: &str,
+    project_id: &str,
+    token: &str,
+) -> Result<String, ConfigError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(update_error(path, e)),
+    };
+    // `TomlError`'s Display quotes the offending line, which may be the token line.
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| update_error(path, format!("malformed TOML: {}", e.message())))?;
+
+    let cloud = doc
+        .entry("cloud")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .ok_or_else(|| update_error(path, "'cloud' is not a table"))?;
+    let same_cloud = cloud
+        .get("url")
+        .and_then(toml_edit::Item::as_str)
+        .is_some_and(|old| old.trim().trim_end_matches('/') == cloud_url);
+    if !same_cloud {
+        // An old bridge URL would send the new token to the previous cloud.
+        cloud.remove("ws_bridge_url");
+    }
+    set_toml_str(cloud, "url", cloud_url);
+    set_toml_str(cloud, "project_id", project_id);
+    set_toml_str(cloud, "token", token);
+
+    // The cloud closes with 4003 when HELLO names another device than the token does.
+    if let Some(agent) = doc.get_mut("agent").and_then(|i| i.as_table_like_mut()) {
+        if agent.contains_key("device_id") {
+            set_toml_str(agent, "device_id", "auto");
+        }
+    }
+    Ok(doc.to_string())
+}
+
+/// Sets `key`, keeping the comments around an existing entry.
+fn set_toml_str(table: &mut dyn toml_edit::TableLike, key: &str, val: &str) {
+    let mut new = toml_edit::Value::from(val);
+    if let Some(item) = table.get_mut(key) {
+        if let Some(old) = item.as_value() {
+            *new.decor_mut() = old.decor().clone();
+        }
+        *item = toml_edit::Item::Value(new);
+    } else {
+        table.insert(key, toml_edit::Item::Value(new));
+    }
+}
+
 /// Validated, safety-locked runtime configuration resolved from built-in defaults -> `agent.toml` -> CLI flags.
 ///
 /// ### Field Safety
@@ -210,6 +337,8 @@ pub struct EffectiveAgentConfig {
     pub ws_bridge_url: String,
     pub project_id: String,
     pub project_slug: Option<String>,
+    /// `--cloud-database` / `[cloud] database`: name or id of the database to auto-sync.
+    pub cloud_database: Option<String>,
     /// `None` = no NexusCANCloud bridge (web-only agent, contract remote-device-v1 §2.3).
     pub token: Option<DeviceApiToken>,
     pub interface: String,
@@ -336,6 +465,8 @@ impl EffectiveAgentConfig {
             non_empty_opt(cli.token.as_deref()).or_else(|| non_empty_opt(t.cloud.token.as_deref()));
         let project_slug = non_empty_opt(cli.project_slug.as_deref())
             .or_else(|| non_empty_opt(t.cloud.project_slug.as_deref()));
+        let cloud_database = non_empty_opt(cli.cloud_database.as_deref())
+            .or_else(|| non_empty_opt(t.cloud.database.as_deref()));
         let (cloud_url, ws_bridge_url, project_id, token) =
             if cloud_url_opt.is_none() && cloud_token_opt.is_none() {
                 (String::new(), String::new(), String::new(), None)
@@ -493,6 +624,7 @@ impl EffectiveAgentConfig {
             ws_bridge_url,
             project_id,
             project_slug,
+            cloud_database,
             token,
             interface,
             resolved_device_id,
@@ -538,16 +670,6 @@ impl EffectiveAgentConfig {
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
     }
 
-    /// Returns the WebSocket endpoint URL including `?token=<nxc_tok_...>` query fallback
-    /// (in addition to `Authorization: Bearer nxc_tok_...` HTTP Upgrade header).
-    /// Returns the bare bridge URL when the cloud bridge is disabled.
-    pub fn authenticated_ws_url(&self) -> String {
-        match &self.token {
-            Some(tok) => append_token_query_param(&self.ws_bridge_url, tok.expose_secret()),
-            None => self.ws_bridge_url.clone(),
-        }
-    }
-
     pub fn cloud_enabled(&self) -> bool {
         self.token.is_some()
     }
@@ -581,39 +703,6 @@ pub fn derive_ws_bridge_url(cloud_url: &str) -> Result<String, ConfigError> {
             ),
         })
     }
-}
-
-/// Appends `?token=...` (or `&token=...`) query parameter to `ws_url` if not already present.
-pub fn append_token_query_param(ws_url: &str, raw_token: &str) -> String {
-    if let Some((_base, query)) = ws_url.split_once('?') {
-        let already_has_token = query
-            .split('&')
-            .any(|pair| pair == "token" || pair.starts_with("token="));
-        if already_has_token {
-            return ws_url.to_string();
-        }
-        let encoded = percent_encode_query_component(raw_token);
-        if query.is_empty() {
-            format!("{ws_url}token={encoded}")
-        } else {
-            format!("{ws_url}&token={encoded}")
-        }
-    } else {
-        let encoded = percent_encode_query_component(raw_token);
-        format!("{ws_url}?token={encoded}")
-    }
-}
-
-fn percent_encode_query_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 /// Maps a user/TOML interface name (`"mock0"`, `"can0"`, `"vcan0"`, `"/dev/ttyUSB0"`, `"COM3"`, etc.)

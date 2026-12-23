@@ -658,7 +658,10 @@ fn allow_remote_tx_config_precedence_and_contradiction() {
     // An explicit remote permission takes precedence over the fallback in the same layer.
     let mixed = "[agent]\nhw_allow_tx = true\nallow_remote_tx = true\nsw_allow_tx = false\n";
     assert_eq!(sw(mixed, &[]).unwrap(), (true, true));
-    assert_eq!(sw(mixed, &["--allow-remote-tx=false"]).unwrap(), (true, false));
+    assert_eq!(
+        sw(mixed, &["--allow-remote-tx=false"]).unwrap(),
+        (true, false)
+    );
     assert_eq!(
         sw(
             "[agent]\nallow_remote_tx = false\nsw_allow_tx = true\n",
