@@ -6,7 +6,7 @@ description: >-
   crates/nexus-protocols (J1939, ISO-TP, UDS, CANopen, XCP, EV BMS/şarj). Use for bit-math, DBC
   grammar, multiplexer trees and higher-layer protocol decoders.
 tools: Read, Write, Edit, Bash, Glob, Grep, WebSearch, WebFetch, TodoWrite, Skill
-model: opus
+model: sonnet
 effort: medium
 color: purple
 skills:

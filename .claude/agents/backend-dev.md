@@ -7,7 +7,7 @@ description: >-
   src-tauri/ — HAL drivers, zero-allocation hot path, concurrency, 60Hz telemetry pipeline and Tauri
   v2 IPC commands.
 tools: Read, Write, Edit, Bash, Glob, Grep, WebSearch, WebFetch, TodoWrite, Skill
-model: opus
+model: sonnet
 effort: medium
 color: orange
 skills:

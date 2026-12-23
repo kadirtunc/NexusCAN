@@ -17,6 +17,8 @@ NexusCAN, Tauri v2 (Modüler Rust Workspace + React/TypeScript) üzerine inşa e
 | **`backend-dev`** | Evrensel Rust HAL, Kaydedici & 60Hz Pipeline | `crates/nexus-core/`, `crates/nexus-hal/`, `crates/nexus-recorder/`, `src-tauri/` | `nexuscan-hal-drivers`, `nexuscan-dbc-pipeline`, `rust-concurrency`, `tauri-v2`, `tauri-ipc`, `tauri-security` |
 | **`frontend-dev`** | Endüstriyel HMI & Tauri v2 60 FPS UI *(Varsayılan `sonnet`; yalnızca kullanıcı açıkça "çok detaylı" / "özellikle iyice" derse `opus`)* | `src/`, `package.json`, `vite.config.ts`, `tsconfig.json` | `tauri-v2`, `tauri-ipc`, `ui-ux-pro-max` *(yalnızca endüstriyel koyu HMI modunda)* |
 | **`qa-hil-verifier`** | Stres Testi, Bit Doğrulama & `vcan0` HIL | `scripts/`, `tests/`, `benches/` | `nexuscan-vcan-hil`, `automotive-testing-hil-test-engineer`, `can-bus-industrial`, `tauri-build` |
+| **`planner`** | Keşif & Plan Mimarı (`opus`, kod yazmaz) | `planning/contracts/` (yalnız plan dosyaları) | `nexus-can`, graphify |
+| **`coder`** | Plan Uygulayıcı & Commit (`sonnet`) | Plandaki dosyalar (alan ajanına atanmamış, çok alanlı işler) | Plan dosyası zorunlu |
 
 ---
 
@@ -48,6 +50,7 @@ Rust ile geliştirme nedenimiz **sıfır kod tekrarıyla her işletim sistemi ve
    - **Canlı Telemetri Düzlemi (`TelemetrySnapshotDto`):** 60Hz akışta string tekrarı yapılmaz; yalnızca yoğun `signalId: u32` anahtarları, `changed_bytes_mask: u64` ve **Retained Mux State** (sayfa hafızası) taşınır.
 4. **Saha ve Donanım Güvenliği (`Listen-Only` & `Clamp`):**
    - Fiziksel CAN kanalları varsayılan olarak **`Listen-Only` (Pasif Dinleme)** modunda açılır; aktif TX / ACK modu kullanıcı tarafından açıkça (`Arm Active Bus`) etkinleştirilir ve tek tuşla **Panic Stop (Stop All TX)** her ekranda erişilebilir olur.
+   - **İstisna (Kullanıcı Kararı) — Headless agent (`nexuscan agent run`):** Donanım varsayılanı **ACK modu** (`hw_allow_tx = true`); sebep: hatta başka ACK veren düğüm yoksa Listen-Only agent ACK vermediği için gönderici sürekli yeniden dener ve hattı bozar. Yazılım TX (`sw_allow_tx`) varsayılanı `false` kalır; Listen-Only isteyen `hw_allow_tx = false` / `require_hw_listen_only = true` verir.
    - Tüm bit çıkarıcı/paketleyiciler `0..512` bit CAN-FD aralığını destekler ve TX paketlemede tüm değerler `[min, max]` aralığına kırpılır (`clamp`).
 5. **Endüstriyel HMI Ergonomisi:**
    - Tüm sayısal/hex alanlarda `font-mono tabular-nums` zorunludur.
@@ -57,6 +60,8 @@ Rust ile geliştirme nedenimiz **sıfır kod tekrarıyla her işletim sistemi ve
    - Yeni renk/token eklemek ya da mevcut değeri değiştirmek **kullanıcı açıkça istemedikçe yasaktır.** Sözlük ve eşleme: `planning/contracts/theme-tokens-v1.md`.
    - Kapı: `node scripts/check-theme-tokens.mjs` (ratchet, sayılar yalnız azalır) her frontend teslimatında PASS olmalı; hedef `--strict`.
 7. **Changelog Disiplini:** Kullanıcıya görünen her değişiklik aynı commit'te `CHANGELOG.md` → `## [Unreleased]` altına (`Added` / `Changed` / `Fixed` / `Security` / `Developer`) kısa ve kullanıcı diliyle eklenir. CI bu bölümü release notlarının başına koyar ve uygulamadaki **Help → Changelog** için build numarasıyla damgalar. Bir release yayınlandıktan sonra repodaki `[Unreleased]` başlığı yayınlanan build'e (`## [0.1.0 build N] — tarih`) çevrilir ve üste yeni boş bir `## [Unreleased]` açılır.
+8. **README Ekran Görüntüsü Disiplini (Kullanıcı Kuralı):** Her `commit` ve `push` öncesinde, değişikliğin görünür etkisi olan her pencere/ekranın güncel ekran görüntüsü alınır ve `README.md` ile `README.tr.md`'de güncellenir. Mevcut bir görselin kapsadığı ekran değiştiyse `docs/assets/` altındaki dosyanın üzerine yazılır; yeni bir ekran/özellikse yeni dosya eklenir ve her iki README'nin ilgili bölümüne (EN/TR `alt` metniyle) bağlanır. Görüntüler gerçek uygulamadan, gerçek veriyle (`mock0` / `vcan0` / örnek `.dbc`) alınır; sahte/elle düzenlenmiş ekran yasaktır. Yöntem: tarayıcı modu (`nexus_bridge` `127.0.0.1:14210` + `npx vite` `:5173`) üzerinde Playwright Chromium ile; olmuyorsa kullanıcıdan masaüstü penceresinin görüntüsü istenir. Görünür etkisi olmayan değişikliklerde (yalnız backend/test/CI/dokümantasyon) bu adım atlanır ve commit mesajında belirtilmez. Ekran görüntüleri aynı commit'e dahil edilir.
+9. **Connection Ekleme Yeri (Kullanıcı Kuralı):** Yeni bir bağlantı/sürücü türü (ör. `remote_direct`, `remote_cloud`) eklenirken yalnız üst menüdeki `NewConnectionModal`'a değil, **Connections sekmesindeki** (`src/components/ConnectionsView.tsx` → `DRIVER_FAMILY_OPTIONS` + profil editörü) ekleme akışına da eklenir; ikisi aynı alan bileşenlerini (`src/components/connection/*Fields.tsx`) paylaşır. Birinde olup diğerinde olmayan sürücü türü teslim edilmez.
 
 ---
 
@@ -74,7 +79,7 @@ Rust ile geliştirme nedenimiz **sıfır kod tekrarıyla her işletim sistemi ve
 
 ## 5. Token Disiplini (Tüm Ajanlar İçin Zorunlu)
 
-1. **Model & Effort Kademesi:** Ajanlar `effort: medium` ile çalışır. `team-lead` yalnızca mimari tasarım, zor eşzamanlılık/kilit analizi ve faz sonu tam QA kapısı için `Agent` çağrısında `effort: "high"` ve/veya `model: "opus"` verebilir (bu madde o izni açıkça verir). `qa-hil-verifier` varsayılan `sonnet`; `frontend-dev` kuralı (§1) aynen geçerli.
+1. **Model & Effort Kademesi:** Model ayrımı §6.1'e göre (keşif/plan `opus`, kod/commit `sonnet`). Ajanlar `effort: medium` ile çalışır. `team-lead` yalnızca mimari tasarım, zor eşzamanlılık/kilit analizi ve faz sonu tam QA kapısı için `Agent` çağrısında `effort: "high"` ve/veya `model: "opus"` verebilir (bu madde o izni açıkça verir). `qa-hil-verifier` varsayılan `sonnet`; `frontend-dev` kuralı (§1) aynen geçerli.
 2. **Kademeli QA:** İterasyonlarda **hafif kapı** (derleme + ilgili crate testleri + değişen dosyaların incelemesi). **Tam kapı** (saldırı/fuzz matrisi, 50k fps benchmark, bellek ölçümü, tüm workspace) yalnızca faz sonunda. Birkaç satırlık düzeltmeleri `team-lead` kendisi `cargo test -q -p <crate>` ile doğrular; ayrı QA ajanı açılmaz.
 3. **Kısa Rapor:** Alt ajan nihai raporu **en fazla 25 satır**: değişen dosyalar, PASS/FAIL tablosu (sayılarla), kontrattan sapmalar, açık riskler (`dosya:satır`). Kod alıntısı, uzun açıklama ve tekrar yok.
 4. **Sessiz Derleme/Test Çıktısı:** `cargo build/check/clippy -q --message-format short`, `cargo test -q`, `cargo nextest run --status-level fail --final-status-level fail`; çıktıyı `| grep -E "^(error|warning: unused)|test result|FAILED|panicked" | head -50` ile süz. Tam log gerekiyorsa dosyaya yaz, yalnızca ilgili satırları oku.
@@ -82,3 +87,17 @@ Rust ile geliştirme nedenimiz **sıfır kod tekrarıyla her işletim sistemi ve
 6. **Kalıcı Kontrol Listeleri:** QA'nın bulduğu hata sınıfları ilgili kontrat dosyasının "Kontrol Listesi" bölümüne eklenir; uygulayıcı ajan teslimden önce bu listeyi kendisi doğrular (düzeltme turlarını önlemek için).
 7. **Tur Ekonomisi:** Küçük işler biriktirilip tek mesajla gönderilir. **Bağlam eşiği:** Bağlamı ~120k token'ı aşmış bir ajana yeni iş verilmez (`SendMessage` ile devam ettirilmez); kontrat dosyasına referansla yeni ajan başlatılır. **Görev boyutu:** Her `Agent` görevi ~100k token içinde bitecek büyüklükte bölünür — somut sınır: bir backend görevi **en fazla 4–5 yeni araç/komut** veya **en fazla ~3 dosyalık değişiklik**; aşarsa paralel ajanlara bölünür (ayrı dosya/router iskeletiyle). Çalışan bir ajan görev ortasında eşiği aşarsa durdurulmaz (yarım işi devretmek daha pahalı); bitince ona yeni iş verilmez (ör. bir faz = backend-A, backend-B ayrı ajanlar); bir ajana art arda birden fazla faz yüklenmez. Revizyon için `SendMessage` yalnızca ajan eşiğin altındaysa ve düzeltme küçükse kullanılır. Gerekmedikçe `WebSearch`/`WebFetch` kullanılmaz (bağımlılık sürüm/feature doğrulaması hariç).
 8. **Graphify-Öncelikli Keşif (Kullanıcı Kuralı):** Kodda bir şey bulmak (tanım, çağıran, dosya) veya ilişki/bağımlılık çıkarmak için **önce** `graphify query "<soru>"` / `graphify path "A" "B"` / `graphify explain "X"` çalıştırılır (`graphify-out/graph.json`); `grep`/`Read` yalnızca graph'ın gösterdiği dosyaları doğrulamak veya graph'ta olmayan bilgi için kullanılır. Kod değiştiren her teslimattan sonra `graphify update .` çağrılır (AST, LLM/token gerektirmez). Alt ajan prompt'larına da bu kural yazılır.
+
+---
+
+## 6. Çalışma Akışı (Kullanıcı Kuralları — onaysız değiştirilemez)
+
+1. **Model Ayrımı — Keşif/Plan `opus`, Kod/Commit `sonnet`:**
+   - Ana oturum: `.claude/settings.json` → `"model": "opusplan"` (plan modunda Opus, uygulama/commit sırasında otomatik Sonnet). Plan modu dışında keşif/plan gerekiyorsa `planner` ajanına devredilir.
+   - Alt ajanlar oturum içinde model değiştiremediği için iş iki ajana bölünür: **`planner`** (`opus`, keşif + plan, kod yazmaz) → **`coder`** veya alan ajanları (`backend-dev`, `frontend-dev`, `protocol-specialist` — hepsi `sonnet`, kod + commit).
+   - `opus` istisnaları yalnızca: `team-lead` (orkestrasyon/mimari), faz sonu tam QA kapısı (§5.1) ve kullanıcının açıkça "çok detaylı" / "özellikle iyice" dediği `frontend-dev` işleri (§1).
+2. **Plansız Kodlama Yasak:** Her yeni geliştirmede (özellik, refactor, birkaç satırı aşan düzeltme) kodlamadan **hemen önce** plan yapılır: ana oturumda plan modu (`EnterPlanMode` → kullanıcı onayı) ya da `planner` ajanının `planning/contracts/<konu>.md` dosyası. Kod yazan ajanın prompt'unda plan dosyası/adım listesi yoksa kod yazılmaz. Yalnızca tek satırlık bariz düzeltmeler (yazım hatası, tek sabit) bu kuraldan muaftır.
+3. **Yeni Arayüzde Numune Zorunlu:** Kullanıcı yeni bir arayüz/ekran/bileşen görünümü istediğinde, planlamadan önce kullanıcıdan **örnek istenir** (ekran görüntüsü, el çizimi, referans uygulama/ekran adı veya mevcut bir NexusCAN ekranı). İstenen görünüm mevcut ekranlardan ve tasarım sisteminden kesin çıkarılamıyorsa **numune gelmeden plan ve kod başlamaz**; tahminle arayüz tasarlanmaz.
+
+
+4. **`rm -rf` Yasağı (Kullanıcı Kuralı):** Hiçbir ajan veya ana oturum `rm -rf` / `rm -r` komutu çalıştırmaz. Silme gerektiğinde önce kullanıcıya sorulur. Derleme çıktısı temizliği araç kendi komutuyla yapılır (ör. `cargo clean`, `cargo clean --profile dev`, `cargo sweep`).

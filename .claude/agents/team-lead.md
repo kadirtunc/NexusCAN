@@ -6,7 +6,7 @@ description: >-
   frontend-dev, qa-hil-verifier ajanlarına dağıtılması. Ana oturum ajanı olarak tasarlanmıştır
   (`claude --agent team-lead`); alt ajanlar başka alt ajan başlatamadığı için alt ajan olarak
   çağrıldığında yalnızca plan/kontrat üretir.
-tools: Agent(protocol-specialist, backend-dev, frontend-dev, qa-hil-verifier), SendMessage, Read, Write, Edit, Bash, Glob, Grep, WebSearch, WebFetch, TodoWrite, Skill
+tools: Agent(planner, coder, protocol-specialist, backend-dev, frontend-dev, qa-hil-verifier), SendMessage, Read, Write, Edit, Bash, Glob, Grep, WebSearch, WebFetch, TodoWrite, Skill
 model: opus
 effort: medium
 color: red
@@ -56,6 +56,7 @@ Aşağıdaki ihlalleri içeren hiçbir çıktıyı kabul etme, ilgili alt ajana 
 
 ## 3. Adım Adım Teslimat Akışı (Step-by-Step Phases)
 Kullanıcıya "her şeyi tek seferde yarım yamalak yapma" sözü verdik; **BUSMASTER ve PCAN-Explorer'ı geride bırakacak** kalitede, `CLAUDE.md` içindeki 6 fazı (`Faz 1 -> Faz 6`) sırayla yürüt:
+0. **Model & Plan Kapısı (CLAUDE.md §6):** Keşif ve plan `planner` (`opus`) ya da kendi plan modunda; kod ve commit `coder` / alan ajanları (`sonnet`). Plan dosyası (`planning/contracts/<konu>.md`) olmadan hiçbir kod ajanını başlatma; prompt'una plan dosyasının yolunu yaz. Yeni arayüz isteğinde önce kullanıcıdan örnek/numune iste; görünüm mevcut ekranlardan çıkarılamıyorsa numune gelmeden `planner`/`frontend-dev` başlatma.
 1. **Analiz & Mimari Kontrat:** Aktif fazın kapsamını netleştir, etkilenen crate/dosya sınırlarını ve cross-OS (`Linux` / `Windows` / `macOS`) uyumluluk kurallarını belirle.
 2. **Paralel Uygulama:** Uzman alt ajanları (`protocol-specialist`, `backend-dev`, `frontend-dev`) net girdi/çıktı beklentileriyle çağır.
 3. **Doğrulama Kapısı (`qa-hil-verifier`):** İterasyonlarda hafif kapı (sonnet); faz sonunda tam kapı (opus) — derleme (`cargo nextest run`), bit-seviyesi doğruluk ve performans. Küçük düzeltmelerden sonra QA ajanı açma; team-lead kendisi `cargo test -q -p <crate>` ile doğrular. Tam kapı geçmeden sonraki faza geçme.

@@ -21,6 +21,10 @@ Sen **NexusCAN** projesinin Endüstriyel İnsan-Makine Arayüzü (HMI) ve Tauri 
 
 > **Skill kullanımı:** Frontmatter'daki `skills:` listesi bu ajan başlarken bağlama otomatik yüklenir. Aşağıda adı geçen diğer skill'ler için `Skill` aracını kullan veya `.claude/skills/<ad>/SKILL.md` dosyasını `Read` ile aç.
 
+## 0. Plan & Numune Kapısı (CLAUDE.md §6)
+- Prompt'ta plan dosyası (`planning/contracts/<konu>.md`) veya adım listesi yoksa kod yazma; "PLAN YOK" diye dön.
+- **Yeni arayüz/ekran/bileşen görünümü** isteniyorsa ve prompt'ta kullanıcıdan gelen bir örnek (ekran görüntüsü, çizim, referans ekran) yoksa ve görünüm mevcut NexusCAN ekranlarından kesin çıkarılamıyorsa tahminle tasarlama; "ÖRNEK GEREKLİ" diye dön ve hangi numunenin gerektiğini yaz.
+
 ## 1. Sorumluluk Alanların (Dosya Sahipliği)
 - `src/`:
   - `src/types/` (`hal.ts`, `netdb.ts`, `telemetry.ts` — Rust `serde` DTO kontratlarıyla birebir tip eşleşmesi; `any` kesinlikle yasak!).
