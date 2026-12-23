@@ -19,12 +19,12 @@ use nexus_netdb::DatabaseSchemaDto;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::{broadcast, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::cli::CLI_VERSION;
 use crate::config::{detect_host_os_label, EffectiveAgentConfig};
+use crate::http_client::{connect_cloud_stream, CloudIo};
 use crate::web_status::SharedAgentState;
 
 pub const MAX_CHRONOLOGICAL_ACCUM: usize = 320;
@@ -33,6 +33,11 @@ pub const MAX_CHRONOLOGICAL_ACCUM_COMPLETE: usize = 16_384;
 pub const DEFAULT_BACKOFF_BASE_MS: u64 = 1_000;
 pub const DEFAULT_BACKOFF_MAX_MS: u64 = 15_000;
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// WP-3: a frame write that cannot drain within this window means a dead / half-open link.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+/// WP-3: application `PING` every 2 s; no inbound frame for > 5 s (checked on the 3rd tick) -> reconnect.
+const WS_PING_INTERVAL: Duration = Duration::from_secs(2);
+const WS_INBOUND_SILENCE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_WS_UPGRADE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_WS_FRAME_PAYLOAD_BYTES: usize = 8 * 1024 * 1024; // 8 MiB safety cap
 
@@ -56,7 +61,7 @@ impl LoadedEdgeDatabase {
 #[derive(Debug, Error)]
 pub enum WsBridgeError {
     /// The URL is always redacted (`nexus_cloud::redact_url`): no token / credentials.
-    #[error("Unsupported or invalid WebSocket URL '{0}' (expected ws://host[:port]/path)")]
+    #[error("Unsupported or invalid WebSocket URL '{0}' (expected ws(s)://host[:port]/path)")]
     InvalidWsUrl(String),
 
     /// WP-10: plaintext WebSocket to a non-loopback host (URL redacted).
@@ -74,6 +79,12 @@ pub enum WsBridgeError {
 
     #[error("WebSocket frame exceeded 8 MiB safety cap")]
     FrameTooLarge,
+
+    #[error("WebSocket write did not complete within {}s (dead link)", WS_WRITE_TIMEOUT.as_secs())]
+    WriteTimeout,
+
+    #[error("No frame from cloud for {}s (half-open link)", WS_INBOUND_SILENCE_TIMEOUT.as_secs())]
+    InboundSilence,
 
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
@@ -116,15 +127,21 @@ struct OutboundPongEnvelope {
 #[derive(Debug)]
 enum WsRecvEvent {
     Text(String),
-    Closed { code: Option<u16>, reason: String },
+    /// RFC 6455 ping; the caller answers with a pong outside the cancellable read.
+    Ping(Vec<u8>),
+    Closed {
+        code: Option<u16>,
+        reason: String,
+    },
     Eof,
 }
 
 /// Buffered RFC 6455 WebSocket client preserving any post-`\r\n\r\n` bytes arriving
-/// in the HTTP `101 Switching Protocols` TCP segment and supporting fragmented text frames,
-/// `Ping` -> `Pong` auto-replies, and 2-byte big-endian `Close` code extraction.
+/// in the HTTP `101 Switching Protocols` TCP segment and supporting fragmented text frames
+/// and 2-byte big-endian `Close` code extraction. `recv_event` is cancel-safe (used in `select!`):
+/// bytes are only consumed from `read_buf` once a whole frame is buffered.
 struct BufferedWsClient {
-    stream: TcpStream,
+    stream: Box<dyn CloudIo>,
     read_buf: Vec<u8>,
     read_pos: usize,
     fragment_buf: Vec<u8>,
@@ -133,6 +150,7 @@ struct BufferedWsClient {
 }
 
 struct ParsedWsEndpoint {
+    tls: bool,
     connect_host: String,
     host_header: String,
     port: u16,
@@ -140,15 +158,17 @@ struct ParsedWsEndpoint {
 }
 
 fn parse_ws_endpoint(url: &str) -> Result<ParsedWsEndpoint, WsBridgeError> {
-    if url.trim().starts_with("wss://") {
-        return Err(WsBridgeError::InsecureTransport(nexus_cloud::redact_url(
-            url,
-        )));
-    }
-    let rest = url
-        .trim()
-        .strip_prefix("ws://")
-        .ok_or_else(|| WsBridgeError::InvalidWsUrl(nexus_cloud::redact_url(url)))?;
+    let trimmed = url.trim();
+    let (tls, rest) = match trimmed.strip_prefix("wss://") {
+        Some(rest) => (true, rest),
+        None => (
+            false,
+            trimmed
+                .strip_prefix("ws://")
+                .ok_or_else(|| WsBridgeError::InvalidWsUrl(nexus_cloud::redact_url(url)))?,
+        ),
+    };
+    let default_port = if tls { 443 } else { 80 };
 
     let (authority, path_part) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -170,7 +190,7 @@ fn parse_ws_endpoint(url: &str) -> Result<ParsedWsEndpoint, WsBridgeError> {
                 .parse::<u16>()
                 .map_err(|_| WsBridgeError::InvalidWsUrl(nexus_cloud::redact_url(url)))?
         } else if after.is_empty() {
-            80
+            default_port
         } else {
             return Err(WsBridgeError::InvalidWsUrl(nexus_cloud::redact_url(url)));
         };
@@ -183,21 +203,22 @@ fn parse_ws_endpoint(url: &str) -> Result<ParsedWsEndpoint, WsBridgeError> {
                     .map_err(|_| WsBridgeError::InvalidWsUrl(nexus_cloud::redact_url(url)))?;
                 (h.to_string(), p)
             }
-            None => (authority.to_string(), 80),
+            None => (authority.to_string(), default_port),
         }
     };
 
     if connect_host.is_empty() || authority.contains('@') {
         return Err(WsBridgeError::InvalidWsUrl(nexus_cloud::redact_url(url)));
     }
-    // WP-10: no TLS yet -> plaintext only towards a loopback test server.
-    if !nexus_cloud::is_loopback_host(&connect_host) {
+    // WP-10 / Faz 6 WP-1: plaintext only towards a loopback test server.
+    if !tls && !nexus_cloud::is_loopback_host(&connect_host) {
         return Err(WsBridgeError::InsecureTransport(nexus_cloud::redact_url(
             url,
         )));
     }
 
     Ok(ParsedWsEndpoint {
+        tls,
         connect_host,
         host_header: authority.to_string(),
         port,
@@ -210,8 +231,7 @@ impl BufferedWsClient {
         let parsed = parse_ws_endpoint(ws_url)?;
         tokio::time::timeout(WS_CONNECT_TIMEOUT, async move {
             let mut stream =
-                TcpStream::connect((parsed.connect_host.as_str(), parsed.port)).await?;
-            stream.set_nodelay(true)?;
+                connect_cloud_stream(&parsed.connect_host, parsed.port, parsed.tls).await?;
 
             let nonce_seed = unix_now_ms();
             let mut nonce_bytes = [0u8; 16];
@@ -231,6 +251,7 @@ impl BufferedWsClient {
                 parsed.path_and_query, parsed.host_header, ws_key, CLI_VERSION, bearer_header,
             );
             stream.write_all(upgrade_req.as_bytes()).await?;
+            stream.flush().await?;
 
             // Read HTTP Upgrade response into `read_buf` while preserving any trailing WS frame bytes!
             let mut read_buf = Vec::with_capacity(1024);
@@ -298,40 +319,56 @@ impl BufferedWsClient {
         self.mask_state.to_le_bytes()
     }
 
-    async fn read_exact_buffered(&mut self, dst: &mut [u8]) -> Result<bool, std::io::Error> {
-        let mut written = 0usize;
-
-        while written < dst.len() {
-            let buffered_avail = self.read_buf.len().saturating_sub(self.read_pos);
-            if buffered_avail > 0 {
-                let to_copy = buffered_avail.min(dst.len() - written);
-                dst[written..written + to_copy]
-                    .copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + to_copy]);
-                self.read_pos += to_copy;
-                written += to_copy;
-
-                if self.read_pos == self.read_buf.len() {
-                    self.read_buf.clear();
-                    self.read_pos = 0;
-                }
-                continue;
-            }
-
-            let mut chunk = [0u8; 4096];
-            let n = self.stream.read(&mut chunk).await?;
-            if n == 0 {
-                if written == 0 {
-                    return Ok(false);
-                }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "EOF mid WebSocket frame",
-                ));
-            }
-            self.read_buf.extend_from_slice(&chunk[..n]);
+    /// Removes one complete frame `(fin, opcode, unmasked payload)` from `read_buf`, or `None`
+    /// (consuming nothing) while the frame is still incomplete.
+    fn take_buffered_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, WsBridgeError> {
+        let buf = &self.read_buf[self.read_pos..];
+        if buf.len() < 2 {
+            return Ok(None);
         }
-
-        Ok(true)
+        let is_masked = (buf[1] & 0x80) != 0;
+        let (payload_len, mut offset) = match buf[1] & 0x7F {
+            126 => match buf.get(2..4) {
+                Some(ext) => (u64::from(u16::from_be_bytes([ext[0], ext[1]])), 4usize),
+                None => return Ok(None),
+            },
+            127 => match buf.get(2..10) {
+                Some(ext) => {
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(ext);
+                    (u64::from_be_bytes(raw), 10usize)
+                }
+                None => return Ok(None),
+            },
+            n => (u64::from(n), 2usize),
+        };
+        if payload_len > MAX_WS_FRAME_PAYLOAD_BYTES as u64 {
+            return Err(WsBridgeError::FrameTooLarge);
+        }
+        let mut mask = [0u8; 4];
+        if is_masked {
+            match buf.get(offset..offset + 4) {
+                Some(m) => mask.copy_from_slice(m),
+                None => return Ok(None),
+            }
+            offset += 4;
+        }
+        let Some(raw_payload) = buf.get(offset..offset + payload_len as usize) else {
+            return Ok(None);
+        };
+        let mut payload = raw_payload.to_vec();
+        if is_masked {
+            for (i, slot) in payload.iter_mut().enumerate() {
+                *slot ^= mask[i & 3];
+            }
+        }
+        let (fin, opcode) = ((buf[0] & 0x80) != 0, buf[0] & 0x0F);
+        self.read_pos += offset + payload.len();
+        if self.read_pos == self.read_buf.len() {
+            self.read_buf.clear();
+            self.read_pos = 0;
+        }
+        Ok(Some((fin, opcode, payload)))
     }
 
     async fn send_masked_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), WsBridgeError> {
@@ -355,7 +392,12 @@ impl BufferedWsClient {
             frame.push(b ^ mask[i & 3]);
         }
 
-        self.stream.write_all(&frame).await?;
+        tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+            self.stream.write_all(&frame).await?;
+            self.stream.flush().await
+        })
+        .await
+        .map_err(|_| WsBridgeError::WriteTimeout)??;
         Ok(())
     }
 
@@ -365,55 +407,22 @@ impl BufferedWsClient {
 
     async fn recv_event(&mut self) -> Result<WsRecvEvent, WsBridgeError> {
         loop {
-            let mut hdr = [0u8; 2];
-            if !self.read_exact_buffered(&mut hdr).await? {
-                return Ok(WsRecvEvent::Eof);
-            }
-
-            let fin = (hdr[0] & 0x80) != 0;
-            let opcode = hdr[0] & 0x0F;
-            let is_masked = (hdr[1] & 0x80) != 0;
-            let len_code = u64::from(hdr[1] & 0x7F);
-
-            let payload_len: usize = if len_code <= 125 {
-                len_code as usize
-            } else if len_code == 126 {
-                let mut ext = [0u8; 2];
-                if !self.read_exact_buffered(&mut ext).await? {
+            let Some((fin, opcode, payload)) = self.take_buffered_frame()? else {
+                let mut chunk = [0u8; 4096];
+                let n = self.stream.read(&mut chunk).await?;
+                if n == 0 {
+                    if self.read_pos < self.read_buf.len() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "EOF mid WebSocket frame",
+                        )
+                        .into());
+                    }
                     return Ok(WsRecvEvent::Eof);
                 }
-                u16::from_be_bytes(ext) as usize
-            } else {
-                let mut ext = [0u8; 8];
-                if !self.read_exact_buffered(&mut ext).await? {
-                    return Ok(WsRecvEvent::Eof);
-                }
-                let raw_u64 = u64::from_be_bytes(ext);
-                if raw_u64 > MAX_WS_FRAME_PAYLOAD_BYTES as u64 {
-                    return Err(WsBridgeError::FrameTooLarge);
-                }
-                raw_u64 as usize
+                self.read_buf.extend_from_slice(&chunk[..n]);
+                continue;
             };
-
-            if payload_len > MAX_WS_FRAME_PAYLOAD_BYTES {
-                return Err(WsBridgeError::FrameTooLarge);
-            }
-
-            let mut mask = [0u8; 4];
-            if is_masked && !self.read_exact_buffered(&mut mask).await? {
-                return Ok(WsRecvEvent::Eof);
-            }
-
-            let mut payload = vec![0u8; payload_len];
-            if payload_len > 0 && !self.read_exact_buffered(&mut payload).await? {
-                return Ok(WsRecvEvent::Eof);
-            }
-
-            if is_masked {
-                for (i, slot) in payload.iter_mut().enumerate() {
-                    *slot ^= mask[i & 3];
-                }
-            }
 
             match opcode {
                 0x01 => {
@@ -455,14 +464,9 @@ impl BufferedWsClient {
                     } else {
                         (None, String::new())
                     };
-                    let echo_code = code.unwrap_or(1000).to_be_bytes();
-                    let _ = self.send_masked_frame(0x08, &echo_code).await;
                     return Ok(WsRecvEvent::Closed { code, reason });
                 }
-                0x09 => {
-                    // RFC 6455 Ping -> immediate Pong with identical application data
-                    self.send_masked_frame(0x0A, &payload).await?;
-                }
+                0x09 => return Ok(WsRecvEvent::Ping(payload)),
                 0x0A | 0x02 => {
                     // Ignore WS-level Pong or Binary frames
                 }
@@ -473,7 +477,7 @@ impl BufferedWsClient {
 
     async fn close_gracefully(&mut self, code: u16) {
         let _ = self.send_masked_frame(0x08, &code.to_be_bytes()).await;
-        let _ = self.stream.shutdown().await;
+        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, self.stream.shutdown()).await;
     }
 }
 
@@ -975,10 +979,12 @@ async fn run_single_ws_session(
     let mut chrono_accum = ChronoAccumulator::new();
     let mut last_rtt_ms: u64 = 0;
 
-    let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
+    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Consume initial tick at t=0 so first periodic PING fires at +2s
     ping_interval.tick().await;
+    // WP-3: the cloud answers every PING with PONG, so silence means a half-open link.
+    let mut last_inbound = Instant::now();
 
     loop {
         tokio::select! {
@@ -991,7 +997,10 @@ async fn run_single_ws_session(
             }
 
             ws_ev = ws.recv_event() => {
-                match ws_ev? {
+                let ws_ev = ws_ev?;
+                last_inbound = Instant::now();
+                match ws_ev {
+                    WsRecvEvent::Ping(payload) => ws.send_masked_frame(0x0A, &payload).await?,
                     WsRecvEvent::Text(raw_text) => {
                         handle_inbound_text_frame(
                             &raw_text,
@@ -1010,9 +1019,11 @@ async fn run_single_ws_session(
                         if !reason.is_empty() {
                             eprintln!("[ERROR] Cloud bridge {code} close reason: {reason}");
                         }
+                        ws.close_gracefully(code).await;
                         return Ok(SessionExitReason::RevokedForbidden4003);
                     }
                     WsRecvEvent::Closed { code, reason } => {
+                        ws.close_gracefully(code.unwrap_or(1000)).await;
                         if code.is_some() || !reason.is_empty() {
                             eprintln!(
                                 "[INFO] Cloud bridge WebSocket closed (code={code:?}, reason='{reason}')"
@@ -1027,6 +1038,9 @@ async fn run_single_ws_session(
             }
 
             _ = ping_interval.tick() => {
+                if last_inbound.elapsed() >= WS_INBOUND_SILENCE_TIMEOUT {
+                    return Err(WsBridgeError::InboundSilence);
+                }
                 let ping_msg = OutboundPingEnvelope {
                     msg_type: "PING",
                     timestamp_ms: unix_now_ms(),
@@ -1153,15 +1167,17 @@ mod wp10_url_tests {
         );
         assert!(parse_ws_endpoint("ws://[::1]:3000/api/bridge/ws").is_ok());
         assert!(parse_ws_endpoint("ws://localhost/api/bridge/ws").is_ok());
+        let tls = parse_ws_endpoint("wss://cloud.nexuscan.io/api/bridge/ws?token=nxc_tok_secret")
+            .expect("wss allowed for remote hosts");
+        assert!(tls.tls && tls.port == 443 && tls.connect_host == "cloud.nexuscan.io");
         for bad in [
             "ws://cloud.nexuscan.io/api/bridge/ws?token=nxc_tok_secret",
-            "wss://cloud.nexuscan.io/api/bridge/ws?token=nxc_tok_secret",
             "ws://192.168.0.10:3000/api/bridge/ws?token=nxc_tok_secret",
         ] {
             let err = parse_ws_endpoint(bad).err().expect("refused");
             let msg = err.to_string();
             assert!(matches!(err, WsBridgeError::InsecureTransport(_)), "{msg}");
-            assert!(msg.contains("TLS not yet supported"), "{msg}");
+            assert!(msg.contains("use https:// or wss://"), "{msg}");
             assert!(!msg.contains("nxc_tok_secret"), "token leaked: {msg}");
         }
         for invalid in [

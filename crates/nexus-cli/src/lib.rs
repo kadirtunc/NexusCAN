@@ -43,7 +43,7 @@ pub use config::{
 };
 pub use http_client::{
     http_get_authenticated, http_get_plain, http_get_plain_with_content_type,
-    sync_project_database_from_cloud, HttpClientError, SyncedCloudDatabase,
+    sync_project_database_from_cloud, HttpClientError, SyncedCloudDatabase, CA_FILE_ENV,
 };
 pub use runner::{run_agent_until_signal, spawn_agent_runtime, RunnerError, RunningAgentHandle};
 pub use web_status::{
@@ -1294,6 +1294,95 @@ token = "nxc_tok_hwlo_test_1234567890"
 
             srv_task.abort();
         }
+    }
+
+    /// Faz 6 WP-3: a cloud that accepts the upgrade and then goes silent (half-open link, like a
+    /// `SIGSTOP`ped proxy) is detected by the PONG/inbound-silence timeout and the agent reconnects
+    /// within 10 s, while the local mock0 pipeline keeps counting frames.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn half_open_cloud_link_is_detected_and_reconnected_without_stalling_local_pipeline() {
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connects_srv = Arc::clone(&connects);
+        let router = Router::new().route(
+            "/api/bridge/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let cnt = Arc::clone(&connects_srv);
+                async move {
+                    cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // Hold the socket open but never read or answer: frozen peer.
+                    ws.on_upgrade(|socket| async move {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        drop(socket);
+                    })
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let cloud_url = format!("http://{addr}");
+        let CliCommand::AgentRun(cli_args) = parse_cli_args([
+            "agent",
+            "run",
+            "--cloud",
+            &cloud_url,
+            "--token",
+            "nxc_tok_half_open_probe",
+            "--project",
+            "proj-half-open",
+            "--iface",
+            "mock0",
+            "--no-auto-sync-dbc",
+        ])
+        .unwrap() else {
+            panic!("expected AgentRun");
+        };
+        let eff_cfg = EffectiveAgentConfig::from_cli_and_optional_file(&cli_args).unwrap();
+        let handle = spawn_agent_runtime(eff_cfg).await.unwrap();
+
+        let started = Instant::now();
+        let mut saw_connected = false;
+        let mut saw_disconnected = false;
+        let mut frames_at_connect = 0u64;
+        while started.elapsed() < Duration::from_secs(12) {
+            let status = handle.live_snapshot().status;
+            if status.cloud_connected && !saw_connected {
+                saw_connected = true;
+                frames_at_connect = status.total_frames_rx;
+            }
+            if saw_connected && !status.cloud_connected {
+                saw_disconnected = true;
+            }
+            if connects.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let elapsed = started.elapsed();
+        let final_status = handle.live_snapshot().status;
+        let _ = handle.shutdown().await;
+        srv_task.abort();
+
+        assert!(saw_connected, "agent never connected");
+        assert!(
+            saw_disconnected,
+            "half-open link never reported cloud_connected=false"
+        );
+        assert!(
+            connects.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "agent did not reconnect after half-open link ({elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "detection took {elapsed:?}"
+        );
+        assert!(
+            final_status.total_frames_rx > frames_at_connect,
+            "local mock0 pipeline stalled while the cloud link was frozen"
+        );
     }
 
     #[tokio::test]

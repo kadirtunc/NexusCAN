@@ -28,8 +28,13 @@ thiserror = { workspace = true }
 parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["io-util"] }
 axum = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
 # CSS Electronics CANsub SDK: `nexuscan cansub-selftest` (contract cansub-v1 §6).
 cansub-rs = { workspace = true, features = ["blocking"] }
+# Agent web server self-signed TLS cert + SHA-256 fingerprint (contract remote-device-v1 §2.4).
+rcgen = { workspace = true }
+ring = { workspace = true }
 
 [dev-dependencies]
 # In-process device emulator + `Device::connect_with_root` for the selftest integration test.

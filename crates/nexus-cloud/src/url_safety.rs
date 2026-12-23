@@ -1,13 +1,13 @@
 //! WP-10 (CRIT-02 / HIGH-11) quick mitigations shared by `nexus-cloud` and `nexus-cli`.
 //!
-//! * TLS is not implemented yet, so plaintext `http://` / `ws://` is only allowed towards a
-//!   loopback test server (`127.0.0.1`, `localhost`, `::1`).
+//! * Remote clouds need TLS (`https://` / `wss://`); plaintext `http://` / `ws://` is only
+//!   allowed towards a loopback test server (`127.0.0.1`, `localhost`, `::1`).
 //! * URLs are redacted (credentials and query string removed) before they are put into any
 //!   error message or log line, because device tokens can travel in `?token=`.
 
 /// Error text used when a plaintext URL points to a non-loopback host.
 pub const TLS_NOT_SUPPORTED_MSG: &str =
-    "TLS not yet supported; use a loopback test server (127.0.0.1, localhost or ::1)";
+    "Plaintext is only allowed to loopback (127.0.0.1, localhost or ::1); use https:// or wss://";
 
 /// `true` for the loopback host names accepted for plaintext transports.
 ///

@@ -6,6 +6,9 @@ release and the app shows this file under **Help → Changelog**.
 
 ## [Unreleased]
 
+### Added
+- **Agent: encrypted cloud connection.** `nexuscan agent run` connects to `https://` / `wss://` clouds; set `NEXUSCAN_CA_FILE` to trust a self-hosted CA. A dead cloud link is detected within 10 s and reconnected without affecting the local capture.
+
 ### Developer
 - **CI:** Pushes and pull requests that change only Markdown, `docs/`, `planning/`, `.claude/` or `skills-lock.json` skip the build/test matrix and the release. Branch rules now require the single `CI result` check, which passes for skipped documentation-only runs.
 - **Tests:** The Panic Stop write-barrier test no longer fails on slow CI runners (it still fails on an early return), and the trace fuzz targets accept SocketCAN error frames, whose `arb_id` carries the 29-bit error-class mask.

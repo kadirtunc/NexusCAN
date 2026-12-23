@@ -1,6 +1,9 @@
-//! Lightweight zero-external-crate async HTTP/1.1 `GET` client over `tokio::net::TcpStream`
-//! for `auto_sync_dbc` database downloads from `NexusCANCloud`.
+//! Lightweight async HTTP/1.1 `GET` client (plaintext to loopback, otherwise TLS via `tokio-rustls`)
+//! for `auto_sync_dbc` database downloads from `NexusCANCloud`. Also hosts the shared
+//! [`connect_cloud_stream`] used by the `ws_bridge` WebSocket client (Faz 6 WP-1).
 
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -8,8 +11,12 @@ use base64::Engine as _;
 use nexus_cloud::DeviceApiToken;
 use serde::Deserialize;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
 
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB safety cap
@@ -17,7 +24,7 @@ const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB safety cap
 #[derive(Debug, Error)]
 pub enum HttpClientError {
     /// The URL is always redacted (`nexus_cloud::redact_url`): no token / credentials.
-    #[error("Unsupported or invalid HTTP URL '{0}' (only http:// is supported without external TLS proxy)")]
+    #[error("Unsupported or invalid HTTP URL '{0}' (expected http(s)://host[:port]/path)")]
     UnsupportedUrl(String),
 
     /// WP-10: plaintext HTTP to a non-loopback host (URL redacted).
@@ -169,7 +176,75 @@ async fn http_get_inner(
     Ok(body)
 }
 
+/// Env var naming an extra PEM CA bundle trusted on top of the Mozilla roots (self-hosted clouds).
+pub const CA_FILE_ENV: &str = "NEXUSCAN_CA_FILE";
+
+/// Plaintext (loopback only) or TLS byte stream towards the cloud.
+pub(crate) trait CloudIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> CloudIo for T {}
+
+/// Opens TCP (+ TLS when `tls`) to `host:port`. Callers enforce the loopback-only plaintext rule.
+pub(crate) async fn connect_cloud_stream(
+    host: &str,
+    port: u16,
+    tls: bool,
+) -> std::io::Result<Box<dyn CloudIo>> {
+    let tcp = TcpStream::connect((host, port)).await?;
+    tcp.set_nodelay(true)?;
+    if !tls {
+        return Ok(Box::new(tcp));
+    }
+    let name = ServerName::try_from(host.to_string())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let stream = TlsConnector::from(tls_client_config()?)
+        .connect(name, tcp)
+        .await?;
+    Ok(Box::new(stream))
+}
+
+// shortcut: extra CA only via env var (read once per process), add `[cloud] ca_file` if operators ask.
+fn tls_client_config() -> std::io::Result<Arc<ClientConfig>> {
+    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let extra = std::env::var_os(CA_FILE_ENV);
+            build_tls_client_config(extra.as_deref().map(Path::new)).map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(std::io::Error::other)
+}
+
+fn build_tls_client_config(extra_ca: Option<&Path>) -> std::io::Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    if let Some(path) = extra_ca {
+        let ca_err = |e: &dyn std::fmt::Display| {
+            std::io::Error::other(format!("{CA_FILE_ENV}='{}': {e}", path.display()))
+        };
+        let mut added = 0usize;
+        for cert in CertificateDer::pem_file_iter(path).map_err(|e| ca_err(&e))? {
+            roots
+                .add(cert.map_err(|e| ca_err(&e))?)
+                .map_err(|e| ca_err(&e))?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(ca_err(&"no PEM certificate found"));
+        }
+    }
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(std::io::Error::other)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 struct ParsedHttpUrl {
+    tls: bool,
     connect_host: String,
     host_header: String,
     port: u16,
@@ -177,15 +252,17 @@ struct ParsedHttpUrl {
 }
 
 fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, HttpClientError> {
-    if url.trim().starts_with("https://") {
-        return Err(HttpClientError::InsecureTransport(nexus_cloud::redact_url(
-            url,
-        )));
-    }
-    let rest = url
-        .trim()
-        .strip_prefix("http://")
-        .ok_or_else(|| HttpClientError::UnsupportedUrl(nexus_cloud::redact_url(url)))?;
+    let trimmed = url.trim();
+    let (tls, rest) = match trimmed.strip_prefix("https://") {
+        Some(rest) => (true, rest),
+        None => (
+            false,
+            trimmed
+                .strip_prefix("http://")
+                .ok_or_else(|| HttpClientError::UnsupportedUrl(nexus_cloud::redact_url(url)))?,
+        ),
+    };
+    let default_port = if tls { 443 } else { 80 };
 
     let (authority, path_part) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -210,7 +287,7 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, HttpClientError> {
                 .parse::<u16>()
                 .map_err(|_| HttpClientError::UnsupportedUrl(nexus_cloud::redact_url(url)))?
         } else if after.is_empty() {
-            80
+            default_port
         } else {
             return Err(HttpClientError::UnsupportedUrl(nexus_cloud::redact_url(
                 url,
@@ -225,7 +302,7 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, HttpClientError> {
                     .map_err(|_| HttpClientError::UnsupportedUrl(nexus_cloud::redact_url(url)))?;
                 (h.to_string(), p)
             }
-            None => (authority.to_string(), 80),
+            None => (authority.to_string(), default_port),
         }
     };
 
@@ -234,14 +311,15 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, HttpClientError> {
             url,
         )));
     }
-    // WP-10: no TLS yet -> plaintext only towards a loopback test server.
-    if !nexus_cloud::is_loopback_host(&connect_host) {
+    // WP-10 / Faz 6 WP-1: plaintext only towards a loopback test server.
+    if !tls && !nexus_cloud::is_loopback_host(&connect_host) {
         return Err(HttpClientError::InsecureTransport(nexus_cloud::redact_url(
             url,
         )));
     }
 
     Ok(ParsedHttpUrl {
+        tls,
         connect_host,
         host_header: authority.to_string(),
         port,
@@ -254,8 +332,7 @@ async fn http_get_raw_response(
     token: Option<&DeviceApiToken>,
 ) -> Result<(u16, String, Vec<u8>), HttpClientError> {
     let parsed = parse_http_url(url)?;
-    let mut stream = TcpStream::connect((parsed.connect_host.as_str(), parsed.port)).await?;
-    stream.set_nodelay(true)?;
+    let mut stream = connect_cloud_stream(&parsed.connect_host, parsed.port, parsed.tls).await?;
 
     let auth_line = match token {
         Some(t) => format!("Authorization: {}\r\n", t.bearer_header_value()),
@@ -272,14 +349,18 @@ async fn http_get_raw_response(
         parsed.path_and_query, parsed.host_header, auth_line
     );
     stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
 
     let mut raw_resp = Vec::with_capacity(4096);
     let mut chunk = [0u8; 8192];
     loop {
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
+        let n = match stream.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            // TLS peer closed without close_notify; Content-Length / chunked checks below catch truncation.
+            Err(e) if parsed.tls && e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        };
         if raw_resp.len().saturating_add(n) > MAX_HTTP_RESPONSE_BYTES {
             return Err(HttpClientError::MalformedResponse(
                 "HTTP response exceeded 16 MiB safety limit".to_string(),
@@ -389,9 +470,11 @@ mod wp10_url_tests {
     fn http_url_is_loopback_only_and_errors_never_contain_secrets() {
         assert!(parse_http_url("http://127.0.0.1:3000/api/x?token=nxc_tok_secret").is_ok());
         assert!(parse_http_url("http://localhost:3000").is_ok());
+        let tls = parse_http_url("https://cloud.nexuscan.io/api?token=nxc_tok_secret").unwrap();
+        assert!(tls.tls && tls.port == 443 && tls.connect_host == "cloud.nexuscan.io");
         for bad in [
             "http://cloud.nexuscan.io/api?token=nxc_tok_secret",
-            "https://cloud.nexuscan.io/api?token=nxc_tok_secret",
+            "http://192.168.0.10:3000/api?token=nxc_tok_secret",
         ] {
             let err = parse_http_url(bad).err().expect("refused");
             let msg = err.to_string();
