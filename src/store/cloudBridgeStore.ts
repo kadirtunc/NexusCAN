@@ -473,7 +473,6 @@ let syntheticSeqCounter = 1;
 let storesBound = false;
 let lifecycleInitialized = false;
 let prevConnectedBusCount = 0;
-let recoveryProvisionAttempted = false;
 
 function persistCurrentSession(): void {
   if (typeof window === 'undefined') return;
@@ -1207,7 +1206,6 @@ function openBridgeSocket(): void {
   ws.onopen = () => {
     if (activeWs !== ws) return;
     reconnectAttempt = 0;
-    recoveryProvisionAttempted = false;
 
     const currentSchema = databaseStore.getPrimaryLiveSchema();
     currentState = {
@@ -1300,65 +1298,20 @@ function openBridgeSocket(): void {
       return;
     }
 
-    // If token was invalidated/revoked (4001/4003) or HTTP upgrade rejected while we still hold a sessionToken, attempt one automatic re-provision
-    if (
-      (ev.code === 4001 || ev.code === 4003 || ev.code === 1006) &&
-      !recoveryProvisionAttempted &&
-      currentState.sessionToken &&
-      currentState.selectedProjectId
-    ) {
-      const targetProj = currentState.projects.find(
-        (p) => p.id === currentState.selectedProjectId,
-      );
-      if (targetProj) {
-        recoveryProvisionAttempted = true;
-        void provisionBridgeSession({
-          baseUrl: currentState.cloudBaseUrl,
-          sessionToken: currentState.sessionToken,
-          userFullName: currentState.userFullName,
-          project: targetProj,
-        })
-          .then((provisioned) => {
-            if (!shouldMaintainConnection) return;
-            currentState = {
-              ...currentState,
-              bridgeToken: provisioned.bridgeToken,
-              deviceId: provisioned.deviceId,
-              deviceName: provisioned.deviceName,
-              streamId: provisioned.streamId,
-            };
-            persistCurrentSession();
-            openBridgeSocket();
-          })
-          .catch(() => {
-            if (!shouldMaintainConnection) return;
-            if (ev.code === 4001 || ev.code === 4003) {
-              shouldMaintainConnection = false;
-              currentState = {
-                ...currentState,
-                status: 'error',
-                autoConnect: false,
-                errorMessage:
-                  'Bulut köprü anahtarı iptal edildi veya oturum süresi doldu. Lütfen tekrar giriş yapın.',
-              };
-              persistCurrentSession();
-              emitFullChange();
-            } else {
-              scheduleReconnect();
-            }
-          });
-        return;
-      }
-    }
-
+    // Faz 6 WP-6: 4001/4003 (e.g. DEVICE_TOKEN_REVOKED) is final: never mint a replacement token
+    // silently. 1006 (network drop or rejected upgrade) only reconnects with backoff below.
     if (ev.code === 4001 || ev.code === 4003) {
       shouldMaintainConnection = false;
       currentState = {
         ...currentState,
-        status: 'error',
+        status: 'disconnected',
         autoConnect: false,
+        // Drop the dead token so it is not persisted; resuming needs an explicit user action.
+        bridgeToken: null,
         errorMessage:
-          ev.reason || 'Bulut köprü yetkisi reddedildi (4003). Lütfen tekrar giriş yapın.',
+          ev.reason === 'DEVICE_TOKEN_REVOKED'
+            ? 'Bu cihazın bulut köprü anahtarı iptal edildi (revoked). Canlı yayın durduruldu.'
+            : ev.reason || `Bulut köprü yetkisi reddedildi (${ev.code}). Lütfen tekrar bağlanın.`,
       };
       persistCurrentSession();
       emitFullChange();
