@@ -350,26 +350,55 @@ mod tests {
 
     #[test]
     fn remote_real_bridge_frame_parses() {
-        let mut frame = nexus_cloud::BridgeTelemetryFrame::empty_heartbeat(7, 123);
-        frame.dropped_frames = 4;
-        frame.chrono_seq_start = Some(42);
-        frame
-            .recent_chronological
-            .push(nexus_cloud::protocol::ChronologicalFrameWireDto {
-                timestamp_us: 9,
-                bus_id: 0,
-                message_key: "EXT:0x18FF50E5".into(),
-                arb_id: 0x18FF_50E5,
-                is_extended: true,
-                is_fd: true,
-                is_brs: true,
-                is_tx: false,
-                is_error: false,
-                dlc: 12,
-                raw_bytes: vec![7; 12],
-            });
-        let json =
-            serde_json::json!({ "type": "TELEMETRY_SNAPSHOT", "snapshot": frame }).to_string();
+        // Captured from a serialized `nexus_cloud::BridgeTelemetryFrame` (nexus-hal must not link nexus-cloud).
+        let json = serde_json::json!({
+          "snapshot": {
+            "activeIdsCount": 0,
+            "buses": [],
+            "chronoSeqStart": 42,
+            "decodedSignalsCount": 0,
+            "droppedFrames": 4,
+            "estimatedBusLoadPct": 0.0,
+            "fpsRx": 0.0,
+            "fpsTx": 0.0,
+            "frames": [],
+            "recentChronological": [
+              {
+                "arbId": 419385573,
+                "busId": 0,
+                "dlc": 12,
+                "isBrs": true,
+                "isError": false,
+                "isExtended": true,
+                "isFd": true,
+                "isTx": false,
+                "messageKey": "EXT:0x18FF50E5",
+                "rawBytes": [
+                  7,
+                  7,
+                  7,
+                  7,
+                  7,
+                  7,
+                  7,
+                  7,
+                  7,
+                  7,
+                  7,
+                  7
+                ],
+                "timestampUs": 9
+              }
+            ],
+            "seq": 7,
+            "timestampUs": 123,
+            "totalFramesRx": 0,
+            "totalFramesTx": 0,
+            "txPanicLatched": false
+          },
+          "type": "TELEMETRY_SNAPSHOT"
+        })
+        .to_string();
         let env: Envelope = serde_json::from_str(&json).expect("envelope");
         assert_eq!(env.kind, "TELEMETRY_SNAPSHOT");
         let s = env.snapshot.expect("snapshot");

@@ -64,8 +64,7 @@ rustix = { version = "1.1", default-features = false, features = ["event", "std"
 [dev-dependencies]
 # `sim`: in-process CANsub emulator (`cansub::sim::SimHandle`) + `Device::connect_with_root` for tests.
 cansub-rs = { workspace = true, features = ["blocking", "discovery", "sim"] }
-# remote_wire tests: a real serialized `BridgeTelemetryFrame` must parse; TLS pin test cert.
-nexus-cloud = { workspace = true }
+# TLS pin test cert.
 rcgen = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

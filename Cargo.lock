@@ -1531,7 +1531,6 @@ dependencies = [
  "getrandom 0.3.4",
  "indexmap",
  "libloading",
- "nexus-cloud",
  "nexus-core",
  "nexus-netdb",
  "nexus-protocols",
