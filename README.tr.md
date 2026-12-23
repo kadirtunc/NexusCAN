@@ -64,106 +64,162 @@ Dosyalar henüz imzalı değil. Windows'ta SmartScreen uyarısında "Yine de ça
 
 ### Bus Analysis
 
-<img src="docs/assets/trace.png" alt="Çözümlenmiş sinyallerle kronolojik trace" width="100%"/>
+<img src="docs/assets/trace.png" alt="Çözümlenmiş sinyallerle kronolojik trace, açılmış kademeli multiplexer frame'i ve E2E alanları" width="100%"/>
 
-**Trace**: Gelen frame'ler zaman sırasıyla, sinyalleri çözümlenmiş olarak listeleniyor (multiplexer'lar, E2E sayaç ve CRC'leri dahil). Kayıtları farklı hızlarda tekrar oynatabilirsiniz. `.trc`, `.asc`, `.blf`, `.log` ve `.csv` içe/dışa aktarılabiliyor.
+**Trace**: Her frame çözümlenmiş olarak listeleniyor, kademeli multiplexer'lar ve E2E sayaç/CRC'leri de dahil. Kayıtları istediğiniz hızda tekrar oynatabilirsiniz. `.trc` `.asc` `.blf` `.log` `.csv` içe/dışa aktarılıyor, `.mf4` içe aktarılıyor.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/assets/plotter.png" alt="Çok eksenli sinyal grafiği"/></td>
-<td width="50%"><img src="docs/assets/bit_matrix.png" alt="DBC bit yerleşim matrisi"/></td>
+<td width="50%"><img src="docs/assets/plotter.png" alt="Ayrı şeritlerde beş canlı sinyal gösteren Plotter"/></td>
+<td width="50%"><img src="docs/assets/bit_matrix.png" alt="Master ve sub-switch sayfalarıyla kademeli multiplexer mesajının bit matrisi"/></td>
 </tr>
 <tr>
-<td><b>Plotter</b>: Çok eksenli canlı grafikler, imleçler, genel bakış şeridi. Trace'ten seçtiğiniz sinyali direkt çizdirebilirsiniz.</td>
-<td><b>DBC Studio</b>: Mesajın bayt/bit yerleşimi (Intel ve Motorola), her sinyalin ölçeği, ofseti, aralığı ve anlık değeri.</td>
+<td><b>Plotter</b>: Canvas üzerinde çok şeritli canlı grafikler. İmleç desteği var, trace'ten direkt çizdirebiliyorsunuz.</td>
+<td><b>Bit Matrix</b>: Intel ve Motorola yerleşimi, kademeli multiplexer sayfalarıyla (<code>SG_MUL_VAL_</code>).</td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/assets/simulation_live.gif" alt="DBC'den üretilmiş simülasyon paneli: göstergeler, trend grafiği ve durum rozetleri canlı veriyle hareket ediyor"/></td>
+<td width="50%"><img src="docs/assets/light_theme.png" alt="Açık temada Plotter"/></td>
+</tr>
+<tr>
+<td><b>Simulation Panels</b>: DBC'den üretilen ibre, LED, grafik ve slider'lar. Canlı bus verisiyle çalışıyor.</td>
+<td><b>Açık tema</b>: Bütün ekranların koyu ve açık teması var.</td>
 </tr>
 </table>
 
-- **Receive / Transmit** (en üstteki görüntü): Her ID tek satırda güncelleniyor, sinyaller ve periyotlar canlı görünüyor. Ham veya sinyal bazlı frame'leri tek seferlik ya da periyodik gönderebilirsiniz. Değerler DBC'deki min/max aralığına kırpılıyor.
+<details>
+<summary><b>Detaylar: Receive / Transmit, error frame'ler, paneller, MF4</b></summary>
+
+- **Receive / Transmit** (en üstteki görüntü): Her ID tek satırda güncelleniyor, sinyaller ve periyotlar canlı görünüyor. Ham veya sinyal bazlı frame'leri tek seferlik ya da periyodik gönderebilirsiniz. Değerler DBC aralığına kırpılıyor. Sağ tık menüsünden TX taslağı ekleyebilir, RX frame'lerini kopyalayabilir, sinyalleri Watch'a ekleyebilir veya mesajı DBC Studio'da açabilirsiniz.
 - **Error Frames**: Bit, stuff, form, ACK, CRC hataları ve error-passive / bus-off geçişleri okunabilir şekilde gösteriliyor. Frame'leri metin olarak kopyalayıp yapıştırabilirsiniz.
-- **Connections Dock**: Bağlı bus'lar adaptörü, modu ve durumuyla alt panelde listeleniyor.
-- **Debug Console**: Backend ve arayüz olaylarını kategorilere ayırarak gösteren, ayrı pencereye alınabilen bir konsol.
-- **Simulation Panels**: DBC sinyallerine bağlanan sürükle-bırak göstergeler (ibre, LED, grafik, buton, slider). İsterseniz veritabanından otomatik taslak da oluşturabilirsiniz.
+- **Ayrı pencerede Trace**: Kayıt sürerken **Open in new window** ile ayırıp **Return to main window** ile geri alabilirsiniz. Pause görünümü yerinde tutuyor, yukarı kaydırınca otomatik kaydırma duruyor.
+- **MF4 içe aktarma**: **Trace → Aç** ile ASAM MDF4 dosyasındaki ham CAN / CAN FD frame'leri yükleniyor. Kanallar, zamanlama, bayraklar ve payload korunuyor. Bir dosyadan en fazla 100.000 frame alınabiliyor.
+- **Connections Dock**: Bütün bus'lar adaptörü, modu ve durumuyla listeleniyor. **Debug Console**: Backend ve arayüz olaylarını kategorilere ayırarak gösteren, ayrı pencereye alınabilen bir konsol.
 
-**Trace ve Receive / Transmit.** Kayıt sürerken Trace oturumunu **Open in new window** ile ayrı pencereye taşıyabilir, **Return to main window** ile geri alabilirsiniz. Pause görünümü yerinde tutar ve kayıt sırasında yukarı kaydırmak otomatik kaydırmayı durdurur. Receive / Transmit sağ tık menüsünden TX taslağı ekleyebilir, seçili RX frame'lerini kopyalayabilir, sinyalleri Watch'a ekleyebilir veya mesajı DBC Studio'da açabilirsiniz.
-
-**MF4 içe aktarma.** ASAM MDF4 (`.mf4`) kaydındaki ham CAN ve CAN FD frame’lerini **Trace → Aç** ile yükleyin. Trace, kayıttaki kanalları, göreli zamanlamayı, frame bayraklarını ve payload’ı korur. Bir dosyadan en fazla 100.000 frame içe aktarılabilir.
+</details>
 
 ### DBC Editor
 
-DBC Studio'da veritabanı satırındaki **Edit DB** ile mesajları, sinyalleri, ECU'ları ve değer tablolarını düzenleyin. **Save** mevcut dosyaya yazar, **Save As** yeni bir kopya oluşturur. Bit Matrix'te sinyali sürükleyerek başlangıç bitini değiştirin ve kademeli multiplexer'larda etkin sayfayı seçin. Communication Matrix ile mesaj ilişkilerini, Network Nodes grafiğiyle ECU'lar arasındaki TX/RX bağlantılarını inceleyin.
+<img src="docs/assets/dbc_editor.png" alt="DBC editörü: sürükle-taşı bit yerleşimi ve çakışma doğrulamasıyla mesaj özellikleri penceresi" width="100%"/>
 
-### CANsub bağlantıları
+<table>
+<tr>
+<td width="50%"><img src="docs/assets/comm_matrix.png" alt="Mesaj ve sinyal bazında TX/RX gösteren ECU iletişim matrisi"/></td>
+<td width="50%"><img src="docs/assets/network_nodes.png" alt="ECU'lar arasındaki TX/RX bağlantılarını gösteren ağ düğümleri grafiği"/></td>
+</tr>
+<tr>
+<td><b>Communication Matrix</b>: Bir hücreye tıklayınca mesajın veya sinyalin TX/RX ataması değişiyor.</td>
+<td><b>Network Nodes</b>: Hangi ECU kime ne gönderiyor, grafik üzerinde görünüyor.</td>
+</tr>
+</table>
 
-**CSS Electronics [CANsub.2](https://www.csselectronics.com/products/can-fd-usb-interface-ethernet-cansub-2) / [CANsub.4](https://www.csselectronics.com/products/can-bus-interface-usb-ethernet-cansub-4)** adaptörlerini Windows, macOS ve Linux'ta USB veya Ethernet üzerinden bağlayabilirsiniz. Connection Profile Editor'da **CSS Electronics CANsub** seçin ve mDNS ile bulunan bir cihazı ya da host/IP ve Device ID ile eklediğiniz cihazı seçin. Sürücü donanım zaman damgalarını kullanır ve Listen-Only modunu cihazda uygular. Panic Stop, cihazdaki TX kuyruğunu ve periyodik gönderimleri de temizler.
+**Edit DB** ile mesajları, sinyalleri, ECU'ları ve değer tablolarını düzenleyip **Save** veya **Save As** ile kaydedebilirsiniz. Bit yerleşiminde sinyali sürükleyerek başlangıç bitini değiştirebilirsiniz.
 
-`nexuscan cansub-selftest <host>` komutu Listen-Only alım istatistiklerini, saat farkını ve error frame'leri JSON olarak raporlar. İsteğe bağlı iki kanallı TX loopback testi de desteklenir.
+### Bağlantılar ve donanım
+
+<img src="docs/assets/connections.png" alt="CSS Electronics CANsub sürücüsü seçili Connection Profile Editor" width="100%"/>
+
+Tek bir profil editöründen SocketCAN, gs_usb / candleLight, SLCAN, PCAN-Basic, Kvaser, Vector XL, CSS Electronics CANsub ve `mock0` simülatörü ayarlanabiliyor. Bütün kanallar **Listen-Only** modunda açılıyor.
+
+<details>
+<summary><b>Detaylar: CANsub</b></summary>
+
+**CSS Electronics [CANsub.2](https://www.csselectronics.com/products/can-fd-usb-interface-ethernet-cansub-2) / [CANsub.4](https://www.csselectronics.com/products/can-bus-interface-usb-ethernet-cansub-4)** adaptörleri Windows, macOS ve Linux'ta USB veya Ethernet üzerinden bağlanabiliyor. mDNS ile bulunan cihazı seçebilir ya da host/IP ve Device ID ile kendiniz ekleyebilirsiniz. Sürücü donanım zaman damgalarını kullanıyor ve Listen-Only modunu cihazın kendisi uyguluyor. Panic Stop, cihazdaki TX kuyruğunu ve periyodik gönderimleri de temizliyor.
+
+`nexuscan cansub-selftest <host>` komutu Listen-Only alım istatistiklerini, saat farkını ve error frame'leri JSON olarak raporluyor. İsteğe bağlı iki kanallı TX loopback testi de yapılabiliyor.
+
+</details>
 
 ### Safety
 
-<img src="docs/assets/tx_control.png" alt="TX modu: bus bazında Listen-Only, Active ve tümünü Disarm" width="62%"/>
+<img src="docs/assets/tx_control.png" alt="TX modu: Bus 2 Listen-Only, Arm butonu ve yanında Stop All TX" width="62%"/>
 
-TX durumu üst çubukta her zaman görünüyor. Disarm anında gerçekleşiyor, arm etmek ise onay istiyor. **Stop All TX** tüm periyodik gönderimleri iptal ediyor, bütün bus'ları disarm ediyor ve diagnostics bağlantılarını kapatıyor. O anda gönderilmekte olan frame'in bitmesini bekliyor (en fazla 250 ms). Bu, `vcan0` üzerinde bağımsız bir dinleyiciyle test edildi: 1000 denemede, Stop'tan sonra hatta tek bir frame bile çıkmadı.
+TX durumu her zaman görünüyor. Bir bus'ı arm etmek açık onay istiyor. **Stop All TX** periyodik gönderimleri iptal ediyor, bütün bus'ları disarm ediyor ve diagnostics bağlantılarını kapatıyor. `vcan0` üzerinde bağımsız bir dinleyiciyle 1000 kez denendi: Stop'tan sonra hatta tek bir frame bile çıkmadı.
 
-- **Hardware Listen-Only (opsiyonel)**: *Require hardware Listen-Only* açıksa, sadece yazılımsal kilit sunabilen bir adaptör hiç açılmıyor. Her bus'ın yanında gerçekte hangi korumanın olduğu yazıyor: donanım, yazılım veya sanal.
-- **Adaptörlere körü körüne güvenilmiyor**: SLCAN sürücüsü, adaptörün listen-only komutuna verdiği cevabı gerçekten kontrol ediyor. Sanal SocketCAN arayüzleri de isminden değil, kernel bilgisinden tespit ediliyor.
+<details>
+<summary><b>Detaylar: Hardware Listen-Only, adaptör kontrolleri</b></summary>
+
+- **Stop All TX**, o anda TX kapısından geçmiş bir yazma varsa onun bitmesini bekliyor. Bekleme en fazla 250 ms sürüyor, aşılırsa raporlanıyor.
+- **Hardware Listen-Only (opsiyonel)**: *Require hardware Listen-Only* açıksa, sadece yazılımsal kilit sunabilen bir adaptör hiç açılmıyor. Her bus'ın yanındaki rozet gerçekte hangi korumanın olduğunu gösteriyor: donanım, yazılım veya sanal.
+- **Adaptörlere körü körüne güvenilmiyor**: SLCAN sürücüsü, adaptörün listen-only komutuna verdiği cevabı gerçekten kontrol ediyor. Sanal SocketCAN arayüzleri isminden değil, kernel bilgisinden tespit ediliyor.
+
+</details>
 
 ### UDS Diagnostics
 
 <img src="docs/assets/ecu_graph.png" alt="Dört ECU'lu harita, BMS seçili ve kimlik bilgileri okunmuş" width="100%"/>
 
-**ECU Graph**: Fonksiyonel tarama (11-bit veya 29-bit) ile ECU'ları buluyor, VIN, parça no, seri no ve SW/HW versiyonlarını otomatik okuyor. Her ECU'nun DTC sayısı ve oturumu görünüyor. Harita kaydediliyor ve her taramada güncelleniyor.
-
-<img src="docs/assets/traffic_dock.png" alt="ISO-TP frame'lerine açılmış çok frame'li cevap" width="100%"/>
-
-**Traffic Dock**: Tüm Diagnostics sekmelerinin altında duran ortak bir panel. Görselde 203 baytlık bir `22 F1 F1` cevabı `SF → FF → FC → 29 × CF` frame'lerine açılmış durumda. Sağ tarafta çözümlenmiş veri ve **P2 / STmin zamanlama kontrolleri** var. İşlem, zaman çizelgesi ve ham frame olmak üzere üç görünümü var.
+**ECU Graph**: Fonksiyonel taramayla (11-bit veya 29-bit) ECU'ları buluyor. VIN, parça no, seri no ve SW/HW bilgilerini otomatik okuyor, her ECU'nun DTC sayısını ve oturumunu gösteriyor.
 
 <table>
+<tr>
+<td width="50%"><img src="docs/assets/traffic_dock.png" alt="ISO-TP frame'lerine açılmış çok frame'li cevap"/></td>
+<td width="50%"><img src="docs/assets/flow_editor.png" alt="Start, ECU Flasher ve End bloklarından oluşan Flow Editor akışı"/></td>
+</tr>
+<tr>
+<td><b>Traffic Dock</b>: Her istek ISO-TP frame'lerine açılıyor, P2 / STmin zamanlamaları kontrol ediliyor.</td>
+<td><b>Flow Editor</b>: UDS, flash, mantık ve döngü blokları. Akışlar sürüm olarak saklanıyor.</td>
+</tr>
 <tr>
 <td width="50%"><img src="docs/assets/did_inspector.png" alt="ISO 14229-1 Annex C kimlik DID'lerini okuyan DID Inspector"/></td>
 <td width="50%"><img src="docs/assets/uds_console.png" alt="VIN okuyan UDS konsolu"/></td>
 </tr>
 <tr>
-<td><b>DID Inspector</b>: ISO 14229-1 Annex C kimlik DID'lerinin tamamı (F180–F19F). ASCII ve BCD tarih çözümleme. ECU'nun desteklemediği DID'lerde gelen NRC olduğu gibi gösteriliyor.</td>
-<td><b>UDS Console</b>: İstediğiniz servisi fiziksel veya fonksiyonel adreslemeyle gönderebilirsiniz. Cevaplar diğer ekranlarla aynı şekilde çözümleniyor.</td>
+<td><b>DID Inspector</b>: F180–F19F kimlik aralığının tamamı. ECU'dan gelen NRC olduğu gibi gösteriliyor.</td>
+<td><b>UDS Console</b>: İstediğiniz servisi fiziksel veya fonksiyonel adreslemeyle gönderebiliyorsunuz.</td>
 </tr>
 </table>
 
-- **Passive Discovery**: Hatta hiçbir şey göndermeden, sadece trafiği dinleyerek tester ↔ ECU çiftlerini buluyor. Listen-Only modunda da çalışıyor.
-- **Physical Sweep**: Aktif tarama yapmak isterseniz ID'leri tek tek deniyor. Stop veya disarm olursa o ana kadarki sonuçla duruyor. 11-bit, 29-bit ve ISO 15765-2 adresleme formatları destekleniyor.
-- **DTC Reports**: `0x19` ReadDTCInformation rapor tipleri ve klasik `19 02` taraması, durum maskeleri çözümlenmiş olarak.
-- **ECU Flashing**: `34` / `36` / `37` servisleriyle flash akışı. Bootloader simülatörü ve `vcan0` üzerinde uçtan uca testleri var. Yükleme sırasında Stop'a basarsanız sonrasında hiçbir silme veya yazma yapılmıyor.
-- **SecurityAccess**: Seed/key profilleri ve dahili algoritmalar. Üreticinin `GenerateKeyEx` DLL'leri ayrı bir yardımcı süreçte (32 veya 64 bit) çalışıyor, DLL çökse bile uygulama etkilenmiyor. Harici program ve HTTP servisi de kullanılabiliyor.
-- **ECU Registry**: Araçlar, gruplar ve ECU'lar (adresleme, oturum, güvenlik ayarları) proje içinde saklanıyor. `.nexusecu.json` olarak içe/dışa aktarılabiliyor.
-- **Flow Editor**: Görsel blok editörü. Değişken, matematik, mantık, döngü, metin, UDS, flash ve log blokları var. Akışlar Simulink bloğu gibi giriş/çıkış portlarıyla çalışıyor. Seçtiğiniz blokları tek bir özel bloğa dönüştürüp tekrar kullanabilirsiniz. Her kayıt ayrı bir sürüm olarak saklanıyor.
-- **Workbench**: Satırlarda aracın ECU'ları, sütunlarda onlara bağlı bloklar var. Bir hücreyi çalıştırıp sonucunu ve çıktılarını görüyorsunuz. Her çalışmanın kaydı (parametreler, dosyalar, çıktılar, log) proje bazında saklanıyor.
-- **Diagnostic Simulation**: UDS DID'lerine veya OBD-II PID'lerine bağlanan, kaydedilebilir gösterge panelleri. Run'a basmadan hiçbir sorgu gönderilmiyor.
-- **OBD-II**: Mode 01 canlı PID'ler.
+<details>
+<summary><b>Detaylar: keşif, DTC, flash, SecurityAccess, Workbench</b></summary>
+
+- **Passive Discovery**: Hiçbir şey göndermeden, sadece trafiği dinleyerek tester ↔ ECU çiftlerini buluyor. Listen-Only modunda çalışıyor, Panic Stop'tan etkilenmiyor. **Physical Sweep** ise ID'leri TX kapısı üzerinden tek tek deniyor, Stop veya disarm olunca duruyor. 11-bit, 29-bit ve ISO 15765-2 adresleme formatları destekleniyor.
+- **DTC Reports**: `0x19` rapor tipleri durum maskeleri çözümlenmiş olarak gösteriliyor, klasik `19 02` taraması da var.
+- **ECU Flashing**: `34` / `36` / `37` servisleriyle flash. Bootloader simülatörü ve `vcan0` üzerinde uçtan uca testleri var. Stop'tan sonra hiçbir silme veya yazma yapılmıyor.
+- **SecurityAccess**: Seed/key profilleri. Üreticinin `GenerateKeyEx` DLL'leri ayrı bir 32/64 bit yardımcı süreçte çalışıyor. Harici program ve HTTP servisi de kullanılabiliyor.
+- **ECU Registry**: Araçlar, gruplar ve ECU'lar proje içinde saklanıyor. `.nexusecu.json` olarak içe/dışa aktarılabiliyor.
+- **Workbench**: Satırlarda ECU'lar, sütunlarda onlara bağlı bloklar var. Her çalışmanın kaydı ayrı tutuluyor.
+- **Diagnostic Simulation**: UDS DID'lerine veya OBD-II PID'lerine bağlanan gösterge panelleri. Run'a basmadan hiçbir sorgu gönderilmiyor. OBD-II Mode 01 canlı PID'ler de var.
+
+</details>
 
 ### Reverse Engineering
 
-Dokümantasyonu olmayan sinyalleri bulmak için ayrı bir sekme. Tamamen pasif çalışıyor, hatta hiçbir şey göndermiyor. Canlı bus'ta da Demo verisiyle de kullanılabiliyor.
+<table>
+<tr>
+<td width="50%"><img src="docs/assets/reverse_engineering.png" alt="0x101 için alan sınıflandırıcısıyla sniffer heatmap"/></td>
+<td width="50%"><img src="docs/assets/signal_inspector.png" alt="Ham bitlerden 16-bit signed aday sinyali çizen Signal Inspector"/></td>
+</tr>
+<tr>
+<td><b>Heatmap + Field Classifier</b>: Bit bazında değişim sıklığı. Sayaçlar, checksum'lar, bayraklar ve fiziksel değerler otomatik bulunuyor.</td>
+<td><b>Signal Inspector</b>: Bitleri sürükleyerek seçiyorsunuz, aday sinyal canlı çiziliyor. Görseldeki motor hızı ham bitlerden bulundu.</td>
+</tr>
+</table>
 
-- **Heatmap**: Her ID bir satır, her bayt sekiz hücre. Renk, bitin ne sıklıkla değiştiğini gösteriyor. Hücrelerin altında bit değerleri ve baytın hex karşılığı yazıyor. CAN-FD'de 512 bitin tamamı görünüyor.
-- **Baseline → Action**: Araçta hiçbir şey yapmadan bir *Baseline* kaydı alıyorsunuz. Sonra butona basarken veya kapıyı açarken *Action* kaydı alıyorsunuz. Ekranda sadece sizin hareketinizle değişen bitler kalıyor. Sayaçlar, checksum'lar ve sensör gürültüsü otomatik eleniyor. `M` tuşuyla zaman çizelgesine işaret koyabilirsiniz.
-- **Field Classifier**: Sabit bitleri, sayaçları (2/4/8 bit), checksum'ları (XOR8, SUM8, CRC8 SAE-J1850, CRC8 AUTOSAR), bayrakları ve fiziksel değerleri otomatik buluyor. Her ID'nin periyodunu ve jitter'ını gösteriyor.
-- **Signal Inspector**: Izgarada bitleri seçiyorsunuz, farklı yorumlarını (uzunluk, Intel/Motorola, signed/unsigned, float, ölçek) aynı anda grafikte görüyorsunuz.
-- **Correlation**: Bus'tan okunan bir OBD-II PID'i (örneğin hız), koyduğunuz işaretler veya başka bir sinyal referans alınıyor. Frame'deki bütün olası bit kombinasyonları deneniyor (klasik bir frame için yaklaşık 6.200 aday, ~0,1 saniyede). En iyi eşleşmeler ölçek ve ofsetleriyle birlikte sıralanıyor. ±500 ms'ye kadar gecikme de tespit ediliyor.
-- **Save to DBC**: Bulduğunuz sinyali isim, ölçek, birim ve değer tablosuyla taslak olarak kaydediyorsunuz. *Apply to bus* ile taslaklar `RE_found.dbc` olarak yükleniyor, trace ve grafiklerde hemen çözümleniyor. Ayrı bir `.dbc` dosyası olarak dışa aktarabilir veya mevcut DBC'nize yeni dosya olarak ekleyebilirsiniz.
-- **Value Scan**: Adım adım daraltarak çalışıyor. Bir değer arıyorsunuz (örneğin 80 km/h), araçta bir şeyi değiştiriyorsunuz, sonra *arttı / azaldı / değişti / değişmedi* diye daraltıyorsunuz. Birkaç adımda doğru sinyal kalıyor. Değerleri ondalık veya `0x` hex girebilirsiniz. Son sekiz adım geri alınabiliyor. Bir milyon aday yaklaşık 50 ms'de taranıyor.
+Tamamen pasif çalışıyor, hatta hiçbir şey göndermiyor.
+
+<details>
+<summary><b>Detaylar: Baseline → Action, korelasyon, Value Scan, DBC'ye kaydetme</b></summary>
+
+- **Baseline → Action**: Hiçbir şey yapmadan *Baseline* kaydı alıyorsunuz, sonra butona basarken *Action* kaydı alıyorsunuz. Ekranda sadece sizin hareketinizle değişen bitler kalıyor, sayaçlar ve gürültü eleniyor. `M` tuşuyla işaret koyabiliyorsunuz.
+- **Field Classifier**: Sabit bitleri, 2/4/8 bit sayaçları, XOR8 / SUM8 / CRC8 SAE-J1850 / CRC8 AUTOSAR checksum'larını, bayrakları ve fiziksel değerleri buluyor. Her ID'nin periyodunu ve jitter'ını gösteriyor. CAN-FD'de 512 bitin tamamı görünüyor ve saniyede 50.000 frame'de bile frame kaybı olmuyor.
+- **Correlation**: Bir OBD-II PID'i, koyduğunuz işaretler veya başka bir aday referans alınıyor. Bütün bit kombinasyonları deneniyor (yaklaşık 6.200 aday, ~0,1 saniyede), ölçek ve ofset hesaplanıyor. ±500 ms'ye kadar gecikme de bulunuyor.
+- **Value Scan**: *Değişti / değişmedi / arttı / azaldı / N arttı / T ms sabit kaldı* seçenekleriyle adım adım daraltıyorsunuz. Son sekiz adım geri alınabiliyor. Bir milyon aday yaklaşık 50 ms'de taranıyor.
+- **Save to DBC**: Bulduğunuz sinyaller kaynak bilgisiyle birlikte taslak olarak kaydediliyor. *Apply to bus* ile `RE_found.dbc` olarak yükleniyor, isterseniz ayrı bir dosya olarak dışa aktarabilir veya mevcut DBC'nize ekleyebilirsiniz. Üretilen her DBC tekrar okunup bit bit doğrulanıyor.
+
+</details>
 
 ### AI Co-pilot (MCP Server)
 
-Uygulamanın içinde bir [Model Context Protocol](https://modelcontextprotocol.io) sunucusu var. Claude Code gibi bir AI asistanı bu sayede analizörün gördüğü veriyi okuyup sorularınıza cevap verebiliyor: *"Bus 0'da en yoğun ID'ler hangileri?"*, *"BMS_Status sinyalini son 10 saniye için özetle"*, *"Bu oturumdaki DTC cevaplarını yorumla"*, *"Son iki kaydı karşılaştır"*.
-
-Sunucu **varsayılan olarak kapalı**. Durum çubuğundaki `MCP` göstergesinden başlatıyorsunuz, panelin kopyaladığı komutla da istemcinizi bağlıyorsunuz:
+Uygulamanın içindeki [Model Context Protocol](https://modelcontextprotocol.io) sunucusu sayesinde Claude Code gibi bir asistan analizörün gördüğü veriyi okuyabiliyor. Örneğin *"Bus 0'da en yoğun ID'ler hangileri?"* veya *"BMS_Status'ü son 10 saniye için özetle"* diye sorabilirsiniz. Sunucu **varsayılan olarak kapalı**, durum çubuğundaki `MCP` göstergesinden başlatılıyor.
 
 ```bash
 claude mcp add --transport http nexuscan http://127.0.0.1:17800/mcp \
   --header "Authorization: Bearer <TOKEN>"
 ```
 
-Sekiz grupta **50 araç** var:
+<details>
+<summary><b>Detaylar: 50 araç ve güvenlik kuralları</b></summary>
 
 | Grup | Araç | Asistan ne yapabiliyor |
 | :--- | :---: | :--- |
@@ -176,7 +232,9 @@ Sekiz grupta **50 araç** var:
 | Runs & Flows | 4 | Workbench çalıştırma geçmişi, flow kütüphanesi |
 | UI Co-pilot | 11 | Arayüz durumunu okuma, sekme değiştirme, mesaj seçme, Trace filtresi, Plotter'a sinyal ekleme, DBC'den Simulation paneli oluşturma, Simulation panelini içe / dışa aktarma (`.nexuspanel.json`, generator'lar devre dışı içe aktarılır), bildirim gösterme, size evet/hayır sorusu sorma, Active Bus onayı isteme |
 
-**Güvenlik.** MCP, bağlı tek bir kanal için **Arm Active Bus** isteği gönderebilir. Her istek için masaüstü uygulamasında yeniden onay gerekir ve kayıtlı bağlantı profili korunur. MCP araçları CAN frame'i gönderemez, UDS servisi çalıştıramaz, flash yapamaz, seed/key hesaplayamaz, replay başlatamaz veya dosya yazamaz. Sunucu yalnızca `127.0.0.1`'i dinliyor, her başlatmada yeni ve rastgele bir token istiyor, loopback olmayan `Host`/`Origin` başlıklarını reddediyor. Her çağrı Debug Console'a (`MCP` kategorisi) yazılıyor, SecurityAccess / Authentication verisi gizleniyor. Ana pencere kapanınca sunucu da duruyor. Açıklamalarıyla tam araç listesi için MCP panelindeki ⓘ butonuna tıklayın.
+**Güvenlik.** MCP, bağlı tek bir kanal için **Arm Active Bus** isteği gönderebilir. Her istek için masaüstü uygulamasında yeniden onay gerekiyor ve kayıtlı bağlantı profili korunuyor. MCP araçları CAN frame'i gönderemez, UDS servisi çalıştıramaz, flash yapamaz, seed/key hesaplayamaz, replay başlatamaz veya dosya yazamaz. Sunucu yalnızca `127.0.0.1`'i dinliyor ve her başlatmada yeni, rastgele bir token istiyor. Loopback olmayan `Host`/`Origin` başlıklarını reddediyor, her çağrıyı Debug Console'a (`MCP` kategorisi) yazıyor ve SecurityAccess / Authentication verisini gizliyor. Ana pencere kapanınca sunucu da duruyor.
+
+</details>
 
 ---
 

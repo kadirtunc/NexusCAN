@@ -83,111 +83,162 @@ Live frame reception, transmission and CAN FD still need hardware validation.
 
 ### Bus analysis
 
-<img src="docs/assets/trace.png" alt="Chronological trace with decoded signals, mux pages and E2E fields" width="100%"/>
+<img src="docs/assets/trace.png" alt="Chronological trace with decoded signals, an expanded cascaded-multiplexer frame and E2E fields" width="100%"/>
 
-**Trace** — chronological capture with fully decoded signals (cascaded multiplexers, E2E counters/CRCs), replay with speed control, `.trc` `.asc` `.blf` `.log` `.csv` import and export.
+**Trace**: every frame decoded, including cascaded multiplexers and E2E counters/CRCs. Replay at any speed. Import and export `.trc` `.asc` `.blf` `.log` `.csv`, and import `.mf4`.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/assets/plotter.png" alt="Multi-axis live signal plotter"/></td>
-<td width="50%"><img src="docs/assets/bit_matrix.png" alt="DBC bit layout matrix for a message"/></td>
+<td width="50%"><img src="docs/assets/plotter.png" alt="Plotter with five live signals in compact split lanes"/></td>
+<td width="50%"><img src="docs/assets/bit_matrix.png" alt="Bit matrix of a cascaded multiplexer message with master and sub-switch pages"/></td>
 </tr>
 <tr>
-<td><b>Plotter</b> — multi-axis live plots on canvas, cursors, overview strip, plot-from-trace.</td>
-<td><b>DBC Studio</b> — byte-by-bit layout matrix (Intel and Motorola), scale/offset/range and live value per signal.</td>
+<td><b>Plotter</b>: live multi-lane plots on canvas, with cursors and plot-from-trace.</td>
+<td><b>Bit Matrix</b>: Intel and Motorola layout with cascaded multiplexer pages (<code>SG_MUL_VAL_</code>).</td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/assets/simulation_live.gif" alt="Simulation panel generated from a DBC: gauges, trend plot and state badges moving with live bus data"/></td>
+<td width="50%"><img src="docs/assets/light_theme.png" alt="Plotter in the light theme"/></td>
+</tr>
+<tr>
+<td><b>Simulation panels</b>: gauges, LEDs, plots and sliders generated from a DBC and driven by the live bus.</td>
+<td><b>Light theme</b>: every screen ships in dark and light.</td>
 </tr>
 </table>
 
-**Error frames and bus health** — CAN error frames are decoded into readable causes (bit, stuff, form, ACK, CRC errors, error-passive / bus-off transitions), and frames can be copied and pasted as text lines (id, standard/extended, FD/BRS, length, data). **Connections dock** — every bus with its adapter, mode and health in a bottom dock. **Debug console** — a detachable window with categorized, rate-limited backend and UI events.
+<details>
+<summary><b>More: Receive / Transmit, error frames, docks, MF4</b></summary>
 
-**Receive / Transmit** (top of this page) — per-ID overwrite view with live decoding and cycle times; periodic and one-shot TX of raw or signal-encoded frames, values clamped to their DBC range. **Simulation panels** — drag-and-drop instrument panels (gauges, LEDs, plots, buttons, sliders) bound to DBC signals, or generated as a draft straight from a database.
+- **Receive / Transmit** (top of this page): an overwrite view per ID with live decoding and cycle times. Send raw or signal-encoded frames once or periodically. Values are clamped to their DBC range. Right-click to add a TX draft, copy RX frames, add signals to Watch or open a message in DBC Studio.
+- **Error frames**: shown as readable causes (bit, stuff, form, ACK, CRC, error-passive and bus-off). You can copy and paste frames as text lines.
+- **Detachable Trace**: **Open in new window** while recording, then **Return to main window**. Pause keeps the viewport, and scrolling back turns off auto-scroll.
+- **MF4 import**: **Trace → Open** loads raw CAN and CAN FD frames from ASAM MDF4, keeping channels, timing, flags and payload. The limit is 100,000 frames per import.
+- **Connections dock** lists every bus with its adapter, mode and health. The **Debug console** shows categorized, rate-limited backend and UI events in a detachable window.
 
-**Trace and Receive / Transmit.** Choose **Open in new window** to detach a Trace session while it records, then **Return to main window** to redock it. Pause keeps the current viewport, and scrolling back disengages auto-scroll. In Receive / Transmit, right-click to add a TX draft, copy selected RX frames, add signals to Watch, or open a message in DBC Studio.
-
-**MF4 import.** Use **Trace → Open** to load raw CAN and CAN FD data frames from an ASAM MDF4 (`.mf4`) recording. Trace keeps the recorded bus channels, relative timing, frame flags and payload. Each import supports up to 100,000 frames.
+</details>
 
 ### DBC editor
 
-In DBC Studio, choose **Edit DB** on a database row to edit messages, signals, ECUs and value tables. **Save** writes to the current file and **Save As** creates a copy. Drag a signal in the Bit Matrix to change its start bit, and select the active page for each multiplexer, including cascaded switches. Use the Communication Matrix to inspect message relationships and the Network Nodes graph to explore TX/RX connections between ECUs.
+<img src="docs/assets/dbc_editor.png" alt="DBC editor: message properties dialog with the drag-to-move bit layout and overlap verification" width="100%"/>
 
-### CANsub connections
+<table>
+<tr>
+<td width="50%"><img src="docs/assets/comm_matrix.png" alt="ECU communication matrix with TX/RX per message and signal"/></td>
+<td width="50%"><img src="docs/assets/network_nodes.png" alt="Network nodes graph showing TX/RX links between ECUs"/></td>
+</tr>
+<tr>
+<td><b>Communication Matrix</b>: click a cell to toggle TX/RX for a message or signal.</td>
+<td><b>Network Nodes</b>: a graph of who sends what to whom.</td>
+</tr>
+</table>
 
-Connect **CSS Electronics [CANsub.2](https://www.csselectronics.com/products/can-fd-usb-interface-ethernet-cansub-2) / [CANsub.4](https://www.csselectronics.com/products/can-bus-interface-usb-ethernet-cansub-4)** adapters over USB or Ethernet on Windows, macOS and Linux. Choose **CSS Electronics CANsub** in the Connection Profile Editor and select a device discovered via mDNS or add it by host/IP and Device ID. The driver uses hardware timestamps and device-enforced Listen-Only. Panic Stop also clears the device's TX queue and periodic jobs.
+Use **Edit DB** to edit messages, signals, ECUs and value tables, then **Save** or **Save As**. Drag a signal in the bit layout to move its start bit.
 
-Run `nexuscan cansub-selftest <host>` for a JSON report with Listen-Only receive statistics, clock offset and error frames. The command also supports an optional two-channel TX loopback test.
+### Connections and hardware
+
+<img src="docs/assets/connections.png" alt="Connection Profile Editor with the CSS Electronics CANsub driver selected" width="100%"/>
+
+One profile editor covers SocketCAN, gs_usb / candleLight, SLCAN, PCAN-Basic, Kvaser, Vector XL, CSS Electronics CANsub and the `mock0` simulator. Every channel opens in **Listen-Only**.
+
+<details>
+<summary><b>More: CANsub</b></summary>
+
+Connect **CSS Electronics [CANsub.2](https://www.csselectronics.com/products/can-fd-usb-interface-ethernet-cansub-2) / [CANsub.4](https://www.csselectronics.com/products/can-bus-interface-usb-ethernet-cansub-4)** over USB or Ethernet on Windows, macOS and Linux. Pick a device found via mDNS, or add one by host/IP and Device ID. The driver uses hardware timestamps and device-enforced Listen-Only. Panic Stop also clears the device's TX queue and periodic jobs.
+
+`nexuscan cansub-selftest <host>` prints a JSON report with Listen-Only receive statistics, clock offset and error frames. It can also run an optional two-channel TX loopback test.
+
+</details>
 
 ### Safety model
 
-<img src="docs/assets/tx_control.png" alt="TX mode popover: per-bus Listen-Only, Active and Disarm all" width="62%"/>
+<img src="docs/assets/tx_control.png" alt="TX mode popover: Bus 2 in Listen-Only, Arm button, Stop All TX next to it" width="62%"/>
 
-TX state is always visible in the top bar. Disarming is instant; arming a bus takes an explicit confirmation. **Stop All TX** cancels periodic jobs, disarms every bus and closes every diagnostic tap. It returns only after any write that had already passed the TX gate has finished (bounded at 250 ms and reported if exceeded), which is verified on `vcan0` by an independent raw-socket sniffer: 1000 races, zero frames after Panic Stop.
+TX state is always visible. Arming a bus needs an explicit confirmation. **Stop All TX** cancels periodic jobs, disarms every bus and closes diagnostic taps. On `vcan0`, an independent raw-socket sniffer saw zero frames after Panic Stop in 1000 races.
 
-- **Fail-closed hardware Listen-Only (opt-in).** Per connection, *Require hardware Listen-Only* refuses to open a physical channel that can only offer a software TX lock. The badge shows what each bus really has: hardware, software or virtual.
-- **Honest adapters.** The SLCAN driver reads the adapter's reply to the Lawicel listen-only command instead of assuming it. Virtual SocketCAN interfaces are detected from kernel facts, never from the interface name.
+<details>
+<summary><b>More: fail-closed Listen-Only, honest adapters</b></summary>
+
+- **Stop All TX** returns only after any write that already passed the TX gate has finished. The wait is bounded at 250 ms and reported if it runs over.
+- **Fail-closed hardware Listen-Only (opt-in)**: *Require hardware Listen-Only* refuses to open a physical channel that offers only a software TX lock. A badge shows what each bus really has: hardware, software or virtual.
+- **Honest adapters**: the SLCAN driver reads the adapter's reply to the listen-only command instead of assuming it worked. Virtual SocketCAN interfaces are detected from kernel facts, never from the interface name.
+
+</details>
 
 ### UDS diagnostics workbench
 
 <img src="docs/assets/ecu_graph.png" alt="ECU graph with four ECUs, the BMS selected and its identification read" width="100%"/>
 
-**ECU Graph** — functional discovery (11-bit or 29-bit), automatic identification (VIN, part, serial, SW/HW numbers), per-node DTC count and session. Draggable nodes; the map persists and grows with every scan.
-
-<img src="docs/assets/traffic_dock.png" alt="Traffic dock with a multi-frame ReadDataByIdentifier expanded into its ISO-TP frames" width="100%"/>
-
-**Traffic Dock** — one pinnable panel under every diagnostics tab. Here a 203-byte `22 F1 F1` response is expanded into its `SF → FF → FC → 29 × CF` frames, with the decoded payload and **P2 / STmin timing checks** on the right. Three views: transactions, interleaved timeline, raw frames.
+**ECU Graph**: functional discovery (11-bit or 29-bit), automatic identification (VIN, part, serial, SW/HW), and DTC count and session per node.
 
 <table>
+<tr>
+<td width="50%"><img src="docs/assets/traffic_dock.png" alt="Traffic dock with a multi-frame ReadDataByIdentifier expanded into its ISO-TP frames"/></td>
+<td width="50%"><img src="docs/assets/flow_editor.png" alt="Flow Editor with a Start, ECU Flasher and End block"/></td>
+</tr>
+<tr>
+<td><b>Traffic Dock</b>: each request is broken into its ISO-TP frames, with P2 / STmin timing checks.</td>
+<td><b>Flow Editor</b>: visual blocks for UDS, flashing, logic and loops, with versioned flows.</td>
+</tr>
 <tr>
 <td width="50%"><img src="docs/assets/did_inspector.png" alt="DID Inspector reading the ISO 14229-1 Annex C identification DIDs"/></td>
 <td width="50%"><img src="docs/assets/uds_console.png" alt="UDS console decoding a VIN read"/></td>
 </tr>
 <tr>
-<td><b>DID Inspector</b> — the full ISO 14229-1 Annex C identification range (F180–F19F), ASCII and BCD-date decoding, honest NRCs for what the ECU does not support.</td>
-<td><b>UDS Console</b> — any service, physical or functional addressing, and a decoder shared with every other view so the same response always reads the same way.</td>
+<td><b>DID Inspector</b>: the full F180–F19F identification range, with honest NRCs.</td>
+<td><b>UDS Console</b>: any service, physical or functional addressing.</td>
 </tr>
 </table>
 
-**Discovery without transmitting** — *passive discovery* finds tester ↔ ECU pairs from traffic alone, works under Listen-Only and survives Panic Stop. When you do want to probe, the *physical sweep* scans request ids strictly one at a time through the gated TX path and stops with a partial result on Panic Stop or disarm. 11-bit, 29-bit and the ISO 15765-2 addressing formats are supported.
+<details>
+<summary><b>More: discovery, DTCs, flashing, SecurityAccess, Workbench</b></summary>
 
-**DTC reports** — `0x19` ReadDTCInformation report types with status-mask decoding, next to the classic DTC scanner (`19 02`).
+- **Passive discovery** finds tester ↔ ECU pairs from traffic alone. It works under Listen-Only and survives Panic Stop. The **physical sweep** probes one request ID at a time through the gated TX path and stops on Panic Stop or disarm. It supports 11-bit, 29-bit and the ISO 15765-2 addressing formats.
+- **DTC reports**: `0x19` report types with status-mask decoding, next to the classic `19 02` scanner.
+- **ECU programming**: `34` / `36` / `37` flashing with a bootloader simulator and `vcan0` end-to-end tests. Nothing is erased or downloaded after a stop.
+- **SecurityAccess**: seed/key profiles. Vendor `GenerateKeyEx` DLLs run in an isolated 32/64-bit helper process. External processes and HTTP services are also supported.
+- **ECU registry**: vehicles, groups and ECUs stored in the project, with `.nexusecu.json` import and export.
+- **Workbench**: ECUs as rows and bound blocks as columns. Each run is kept in an append-only run store.
+- **Diagnostic Simulation**: instrument panels bound to UDS DIDs or OBD-II PIDs. They never poll until you press Run. OBD-II Mode 01 live PIDs are included.
 
-**ECU programming** — UDS flashing pipeline (`34` RequestDownload / `36` TransferData / `37` RequestTransferExit) with a bootloader simulator and `vcan0` end-to-end tests. Stop and Panic Stop are honoured while the image is loading: nothing is erased or downloaded after a stop.
-
-**SecurityAccess key providers** — seed/key profiles with built-in algorithms, vendor `GenerateKeyEx` DLLs/shared libraries run in an isolated 32/64-bit helper process (a crashing vendor library cannot take the app down), external processes or an HTTP service.
-
-**ECU registry** — vehicles, groups and ECU records (addressing, session and security settings) stored in the project, with field-level validation, `{ecu.*}` variables for flows and `.nexusecu.json` import/export.
-
-**Flow Editor** — a protocol-agnostic visual block editor (renamed from the UDS flow editor). It includes variables, math, logic, loops and text blocks, and UDS, flash and log blocks. Flows behave like Simulink blocks: typed `flow_in` / `flow_out` ports with units and ranges, bindable parameters, and outcomes such as `ok` / `safe_abort` / `error`. Any selection can become a reusable custom block, and blocks can be nested. Every saved flow is an immutable revision in the flow library.
-
-**Workbench** — the operations view: rows are the ECUs of the active vehicle, columns are the blocks bound to them. Run one cell, see its outcome and outputs, open the full run record (parameters, files, outputs, log excerpt). Every Workbench run is appended to a per-project, append-only run store.
-
-**Diagnostic Simulation** (formerly UDS Panel) — saved drag-and-drop instrument panels bound to UDS DIDs **or OBD-II Mode 01 PIDs**, kept in the project file with import/export. Panels never poll or write until you press Run.
-
-Also in the box: OBD-II Mode 01 live PIDs (labelled as OBD, not UDS) and the UDS Console.
+</details>
 
 ### Reverse engineering
 
-A dedicated **Reverse Engineering** tab for finding undocumented signals. It is passive only: nothing here transmits, and it runs on live buses (SocketCAN, adapters, the bridge) as well as on the clearly badged Demo source.
+<table>
+<tr>
+<td width="50%"><img src="docs/assets/reverse_engineering.png" alt="Sniffer heatmap with the field classifier for 0x101"/></td>
+<td width="50%"><img src="docs/assets/signal_inspector.png" alt="Signal Inspector plotting a 16-bit signed candidate from raw bits"/></td>
+</tr>
+<tr>
+<td><b>Heatmap + field classifier</b>: per-bit toggle heat, with counters, checksums, flags and physical values detected automatically.</td>
+<td><b>Signal Inspector</b>: drag across bits to plot a candidate signal live. This one is a motor speed found from raw bits.</td>
+</tr>
+</table>
 
-- **Sniffer heatmap** — one row per ID, eight cells per byte, colour = how often each bit toggles. Bit values and byte hex are shown under every cell, and CAN-FD rows cover all 512 bits. Rendered on Canvas, it stays at zero dropped frames at 50 000 frames/s.
-- **Baseline → Action diff** — record a *Baseline* while nothing happens, then an *Action* while you press the button or open the door. Only the bits that moved during the action stay highlighted; counters, checksums and sensor noise are muted automatically. Event markers (`M`) stamp moments on the timeline.
-- **Field classifier** — per-bit entropy plus automatic detection of constant bits, rolling counters (2/4/8-bit), checksums (XOR8, SUM8, CRC8 SAE-J1850, CRC8 AUTOSAR 0x2F), flags and physical values (Intel vs Motorola chosen by smoothness), with period and jitter per ID.
-- **Signal Inspector** — select bits on a byte × bit grid and see up to four candidate interpretations (length, byte order, signed, float32/64, factor/offset) plotted live. All bit math comes from the same compiled-DBC engine used everywhere else.
-- **Correlation search** — against an OBD-II PID decoded from responses on the bus, numeric values at your markers, or another candidate. An exhaustive sweep (every start bit × length × byte order × sign, about 6 200 candidates for a classic frame in about 0.1 s) ranks fields by |r|, fits factor/offset by least squares and finds time lags of up to ±500 ms.
-- **Save to DBC** — a found signal becomes a draft (name, scaling, range, unit, value table, plus provenance such as `RE: r=0.998 lag=+120ms ref=OBD 0x0D`) kept in the project. *Apply to bus* loads all drafts as `RE_found.dbc` so the trace, inspector and plots decode them immediately. *Export .dbc* writes a standalone file, and *Merge into DBC…* adds them to an existing database as a new file. Every generated DBC is re-parsed and verified bit-for-bit before it is offered.
-- **Value Scan** — iterative narrowing: scan for an exact, physical (with scale presets such as ×0.01 or −40 offset), range or unknown value, change something on the vehicle, then narrow with *changed / unchanged / increased / decreased / increased by N / stable for T ms* until the signal is left. Values can be typed in decimal or `0x` hex. Undo goes back up to eight steps, and identically moving nested fields are grouped. A million candidates are scanned in about 50 ms; any result opens in the Signal Inspector or saves to DBC.
+Passive only, so nothing here transmits.
+
+<details>
+<summary><b>More: Baseline → Action, correlation, Value Scan, Save to DBC</b></summary>
+
+- **Baseline → Action diff**: record a baseline while nothing happens, then an action while you press the button. Only the bits that moved stay highlighted, and counters and noise are muted. Press `M` to add a marker.
+- **Field classifier**: detects constant bits, 2/4/8-bit counters, XOR8 / SUM8 / CRC8 SAE-J1850 / CRC8 AUTOSAR checksums, flags and physical values, with period and jitter per ID. CAN-FD rows cover all 512 bits, with zero dropped frames at 50,000 frames/s.
+- **Correlation**: compares candidates against an OBD-II PID, your markers or another candidate. It sweeps every start bit × length × byte order × sign (about 6,200 candidates in about 0.1 s) and fits factor and offset. It finds lags up to ±500 ms.
+- **Value Scan**: narrow down with *changed / unchanged / increased / decreased / increased by N / stable for T ms*. Undo goes back up to eight steps. It scans a million candidates in about 50 ms.
+- **Save to DBC**: findings become drafts with provenance. *Apply to bus* loads them as `RE_found.dbc`, or you can export them or merge them into an existing DBC. Every generated DBC is re-parsed and verified bit for bit.
+
+</details>
 
 ### AI co-pilot (MCP server)
 
-NexusCAN has a built-in [Model Context Protocol](https://modelcontextprotocol.io) server, so an AI assistant such as Claude Code can read what the analyzer sees and answer questions about it: *"Which IDs are the busiest on bus 0?"*, *"Summarise BMS_Status over the last 10 s"*, *"Interpret the DTC responses in this session"*, *"Compare the last two recordings"*.
-
-It is **off by default**. Start it from the `MCP` indicator in the status bar, then connect your client with the command the panel copies for you:
+A built-in [Model Context Protocol](https://modelcontextprotocol.io) server lets an assistant such as Claude Code read what the analyzer sees. You can ask things like *"Which IDs are the busiest on bus 0?"* or *"Summarise BMS_Status over the last 10 s"*. It is **off by default**: start it from the `MCP` indicator in the status bar.
 
 ```bash
 claude mcp add --transport http nexuscan http://127.0.0.1:17800/mcp \
   --header "Authorization: Bearer <TOKEN>"
 ```
 
-**50 tools** across eight groups.
+<details>
+<summary><b>More: the 50 tools and the safety rules</b></summary>
 
 | Group | Tools | What the assistant can do |
 | :--- | :---: | :--- |
@@ -200,7 +251,9 @@ claude mcp add --transport http nexuscan http://127.0.0.1:17800/mcp \
 | Runs & flows | 4 | Workbench run history, flow library |
 | UI co-pilot | 11 | Read the UI state, switch tabs, select a message, set the Trace filter, add signals to the Plotter, create a Simulation panel from a DBC, import / export a Simulation panel (`.nexuspanel.json`, generators imported disabled), show a notification, ask you a yes/no question, request Active Bus approval |
 
-**Safety.** MCP can request **Arm Active Bus** for one connected channel. Each request requires fresh approval in the desktop app and preserves the saved connection profile. MCP tools cannot transmit CAN frames, run UDS services, flash, compute seed/keys, start a replay or write files. The server binds to `127.0.0.1` only, requires a fresh random token on every start, rejects non-loopback `Host`/`Origin`, logs every call to the Debug Console (category `MCP`) and redacts SecurityAccess / Authentication data. It stops when the main window closes. Click ⓘ in the MCP panel for the full tool list with descriptions.
+**Safety.** MCP can request **Arm Active Bus** for one connected channel. Each request needs fresh approval in the desktop app, and the saved connection profile is preserved. MCP tools cannot transmit CAN frames, run UDS services, flash, compute seed/keys, start a replay or write files. The server binds to `127.0.0.1` only and requires a fresh random token on every start. It rejects non-loopback `Host`/`Origin`, logs every call to the Debug Console (category `MCP`) and redacts SecurityAccess / Authentication data. It stops when the main window closes.
+
+</details>
 
 ---
 
