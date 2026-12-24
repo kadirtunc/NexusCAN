@@ -1,6 +1,6 @@
 /**
  * Cloud bridge client checks against fake WebSocket / fetch / XHR / Tauri IPC and a manual clock.
- * Run: `npm run test:cloudbridge`
+ * Run: `npx esbuild src/store/cloudBridge.test.ts --bundle --platform=node --format=esm | node --input-type=module`
  */
 import type { DatabaseSchemaDto } from '../types/netdb';
 
