@@ -30,6 +30,7 @@ release and the app shows this file under **Help → Changelog**.
 - **Cloud bridge: complete frame stream from the desktop.** Frames waiting for a slow connection are kept and sent later. Each update carries its position in the stream and says when frames were left out.
 - **SocketCAN: diagnostic frame times.** A fast ECU reply no longer shows an earlier time than the diagnostic request it answers.
 - **SocketCAN agent startup.** The agent attaches to an already-up interface and uses the kernel's existing bit timing. Agent deployment, start and stop leave the link and controller mode alone. A Listen-Only request locks software TX, with strict hardware Listen-Only available for a controller that is already silent.
+- **Remote agent: first frame after arming.** A frame sent right after arming TX on a remote agent is no longer refused as "not armed".
 - **Remote Agent TX.** An explicit `allow_remote_tx = true` lets the desktop arm TX in ACK mode even when the configuration also includes `sw_allow_tx = false`. The desktop recognizes TX permission from older agents and shows whether software TX is currently armed.
 - Use **Add LAN / VPN** or **Add Cloud** on the Connections tab to open the corresponding remote agent profile form.
 - **Correct cycle times on Linux SocketCAN.** Frames are now stamped with the kernel's receive time instead of the moment the app reads them, so on a busy or slow host (e.g. a BeagleBone agent) a 10 ms message no longer shows a cycle time of ~0.3 ms.

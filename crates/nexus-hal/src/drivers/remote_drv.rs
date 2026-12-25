@@ -808,12 +808,12 @@ impl Reader {
                             env.error.as_deref().unwrap_or("no reason given")
                         )))
                     };
+                    // Before the reply: the caller may send, or disarm again, as soon as it wakes.
+                    self.shared.tx_armed.store(armed, Ordering::SeqCst);
                     let delivered = reply.send(res).is_ok();
-                    self.shared
-                        .tx_armed
-                        .store(armed && delivered, Ordering::SeqCst);
                     if armed && !delivered {
                         // Nobody waits any more: the pipeline treats the arm as failed.
+                        self.shared.tx_armed.store(false, Ordering::SeqCst);
                         let lo = self.agent_listen_only();
                         send_text(
                             ws,
