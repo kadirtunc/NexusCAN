@@ -691,6 +691,7 @@ function buildStandbyOrCurrentSnapshot(): TelemetrySnapshotDto {
         : 0,
     totalFramesRx: Math.max(0, header.totalFramesRx),
     totalFramesTx: Math.max(0, header.totalFramesTx),
+    totalFramesErr: header.totalFramesErr,
     droppedFrames: Math.max(0, header.droppedFrames),
     activeIdsCount:
       connectedBuses.length > 0 ? Math.max(0, header.activeIdsCount) : framesSlice.frames.length,
@@ -816,7 +817,53 @@ function settleSchemaHandshake(upload: boolean): void {
 }
 
 const MAX_PENDING_CLOUD_CHRONO = 320;
-let pendingOutboundChrono: ChronologicalFrameDto[] = [];
+const MAX_PENDING_CLOUD_CHRONO_COMPLETE = 16_384;
+
+interface OutboundChrono {
+  frames: ChronologicalFrameDto[];
+  /** Cloud asked for every frame (`RATE_CONTROL.completeChrono`). */
+  complete: boolean;
+  /** Index right after the newest accumulated frame. */
+  endIndex: number;
+  lastTotal: number | null;
+  truncated: boolean;
+}
+
+const newOutboundChrono = (): OutboundChrono => ({
+  frames: [],
+  complete: false,
+  endIndex: 0,
+  lastTotal: null,
+  truncated: false,
+});
+
+/** Same rules as `ChronoAccumulator` in `nexus-cli/src/ws_bridge.rs`; lives as long as one socket. */
+let outboundChrono = newOutboundChrono();
+
+const totalFramesIngested = (snap: TelemetrySnapshotDto): number =>
+  snap.totalFramesRx + snap.totalFramesTx + (snap.totalFramesErr ?? 0);
+
+function accumulateOutboundChrono(snap: TelemetrySnapshotDto): void {
+  const acc = outboundChrono;
+  const total = totalFramesIngested(snap);
+  // Local counters were reset, or frames before this snapshot never reached us.
+  if (
+    acc.lastTotal !== null &&
+    (total < acc.lastTotal || total - snap.recentChronological.length > acc.lastTotal)
+  ) {
+    acc.truncated = true;
+  }
+  acc.lastTotal = total;
+  acc.endIndex = total;
+  acc.frames.push(...snap.recentChronological);
+  const overflow =
+    acc.frames.length - (acc.complete ? MAX_PENDING_CLOUD_CHRONO_COMPLETE : MAX_PENDING_CLOUD_CHRONO);
+  if (overflow > 0) {
+    acc.frames.splice(0, overflow);
+    acc.truncated = true;
+  }
+}
+
 let lastPingSentPerfMs = 0;
 
 /**
@@ -904,7 +951,7 @@ function coalesceFramesForCloudSnapshot(
 function handleOutboundSnapshot(snap: TelemetrySnapshotDto, isLiveStreamTick: boolean): void {
   const ws = activeWs;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
-    pendingOutboundChrono = [];
+    outboundChrono = newOutboundChrono();
     return;
   }
 
@@ -920,17 +967,11 @@ function handleOutboundSnapshot(snap: TelemetrySnapshotDto, isLiveStreamTick: bo
     });
   }
 
-  if (snap.recentChronological.length > 0) {
-    if (pendingOutboundChrono.length === 0) {
-      pendingOutboundChrono = [...snap.recentChronological];
-    } else {
-      pendingOutboundChrono.push(...snap.recentChronological);
-    }
-    if (pendingOutboundChrono.length > MAX_PENDING_CLOUD_CHRONO) {
-      pendingOutboundChrono = pendingOutboundChrono.slice(
-        pendingOutboundChrono.length - MAX_PENDING_CLOUD_CHRONO,
-      );
-    }
+  if (isLiveStreamTick) {
+    accumulateOutboundChrono(snap);
+  } else if (outboundChrono.lastTotal === null) {
+    // A standby snapshot repeats known frames: it only sets where the index starts.
+    outboundChrono.lastTotal = outboundChrono.endIndex = totalFramesIngested(snap);
   }
 
   if (isLiveStreamTick) {
@@ -948,9 +989,10 @@ function handleOutboundSnapshot(snap: TelemetrySnapshotDto, isLiveStreamTick: bo
   const outboundSnap: TelemetrySnapshotDto = {
     ...snap,
     frames: coalesceFramesForCloudSnapshot(snap.frames),
-    recentChronological: pendingOutboundChrono,
+    recentChronological: outboundChrono.frames,
+    chronoSeqStart: Math.max(0, outboundChrono.endIndex - outboundChrono.frames.length),
+    chronoTruncated: outboundChrono.truncated,
   };
-  pendingOutboundChrono = [];
 
   try {
     ws.send(
@@ -959,6 +1001,8 @@ function handleOutboundSnapshot(snap: TelemetrySnapshotDto, isLiveStreamTick: bo
         snapshot: outboundSnap,
       }),
     );
+    outboundChrono.frames = [];
+    outboundChrono.truncated = false;
     if (isLiveStreamTick) {
       lastLiveSnapshotSentAtPerfMs = nowPerf;
     }
@@ -1240,6 +1284,7 @@ function handleCloudInboundMessage(rawText: string): void {
     }
     case 'RATE_CONTROL': {
       if (typeof parsed.targetHz === 'number' && VALID_TARGET_HZ.has(parsed.targetHz)) {
+        outboundChrono.complete = parsed.completeChrono === true;
         currentState = {
           ...currentState,
           targetHz: parsed.targetHz as CloudBridgeTargetHz,
@@ -1363,6 +1408,7 @@ function openBridgeSocket(): void {
   }
 
   activeWs = ws;
+  outboundChrono = newOutboundChrono();
 
   ws.onopen = () => {
     if (activeWs !== ws) return;

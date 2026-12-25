@@ -66,6 +66,10 @@ export interface TelemetrySnapshotDto {
   buses: BusHealthDto[];
   frames: FrameTelemetryDto[];
   recentChronological: ChronologicalFrameDto[];
+  /** Cloud bridge only: stream-wide index of `recentChronological[0]`. */
+  chronoSeqStart?: number;
+  /** Cloud bridge only: frames were omitted since the previous snapshot. */
+  chronoTruncated?: boolean;
   replay?: TraceReplayStatusDto;
 }
 

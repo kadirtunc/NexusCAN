@@ -30,6 +30,11 @@ use crate::web_status::SharedAgentState;
 pub const MAX_CHRONOLOGICAL_ACCUM: usize = 320;
 /// Per-emission cap while the cloud requests a complete chronological stream (live test run).
 pub const MAX_CHRONOLOGICAL_ACCUM_COMPLETE: usize = 16_384;
+/// Response header of a rejected `/api/bridge/ws` upgrade that names the cloud error code.
+const REJECT_CODE_HEADER: &str = "X-Nexus-Error-Code";
+/// The only codes that end the bridge for good; a bare 401/403 may come from a reverse proxy.
+const PERMANENT_REJECT_CODES: [&str; 2] =
+    ["MISSING_BRIDGE_TOKEN", "INVALID_OR_REVOKED_BRIDGE_TOKEN"];
 pub const DEFAULT_BACKOFF_BASE_MS: u64 = 1_000;
 pub const DEFAULT_BACKOFF_MAX_MS: u64 = 15_000;
 /// WP-4: without a `SCHEMA_ACK` within this window the schema is sent anyway.
@@ -76,8 +81,13 @@ pub enum WsBridgeError {
     #[error("WebSocket I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("WebSocket HTTP Upgrade rejected with status {status}: {detail}")]
-    UpgradeRejected { status: u16, detail: String },
+    #[error("WebSocket HTTP Upgrade rejected with status {status}: {detail} (code: {code:?})")]
+    UpgradeRejected {
+        status: u16,
+        detail: String,
+        /// `X-Nexus-Error-Code`; `None` when the answer did not come from the cloud gateway.
+        code: Option<String>,
+    },
 
     #[error("WebSocket frame exceeded 8 MiB safety cap")]
     FrameTooLarge,
@@ -266,6 +276,7 @@ impl BufferedWsClient {
                     return Err(WsBridgeError::UpgradeRejected {
                         status: 0,
                         detail: "HTTP Upgrade headers exceeded 16 KiB".to_string(),
+                        code: None,
                     });
                 }
                 let n = stream.read(&mut scratch).await?;
@@ -273,6 +284,7 @@ impl BufferedWsClient {
                     return Err(WsBridgeError::UpgradeRejected {
                         status: 0,
                         detail: "EOF while reading HTTP Upgrade response".to_string(),
+                        code: None,
                     });
                 }
                 read_buf.extend_from_slice(&scratch[..n]);
@@ -287,9 +299,15 @@ impl BufferedWsClient {
                 .unwrap_or(500);
 
             if status != 101 {
+                let code = header_text
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case(REJECT_CODE_HEADER))
+                    .map(|(_, value)| value.trim().to_string());
                 return Err(WsBridgeError::UpgradeRejected {
                     status,
                     detail: first_line.to_string(),
+                    code,
                 });
             }
 
@@ -892,10 +910,11 @@ pub async fn run_ws_bridge_supervisor(
             }
             Err(WsBridgeError::UpgradeRejected {
                 status: status @ (401 | 403),
-                detail,
-            }) => {
+                code: Some(code),
+                ..
+            }) if PERMANENT_REJECT_CODES.contains(&code.as_str()) => {
                 eprintln!(
-                    "[ERROR] Cloud bridge rejected HTTP Upgrade with {status} ({detail}). Device token is invalid or revoked; stopping reconnects."
+                    "[ERROR] Cloud bridge rejected HTTP Upgrade with {status} ({code}). Device token is invalid or revoked; stopping reconnects."
                 );
                 shared_state.write_metrics(|m| {
                     m.revoked_stopped = true;

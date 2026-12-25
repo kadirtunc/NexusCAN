@@ -25,6 +25,8 @@ release and the app shows this file under **Help → Changelog**.
 - **Agent: less data on reconnect.** The agent sends its signal database to the cloud only when the cloud does not already have that exact file.
 
 ### Fixed
+- **Agent: cloud outages no longer stop it.** The agent stops for good only when the cloud reports a missing, invalid or revoked device token. Any other refusal, such as a proxy error or a cloud database outage, is retried.
+- **Cloud bridge: complete frame stream from the desktop.** Frames waiting for a slow connection are kept and sent later. Each update carries its position in the stream and says when frames were left out.
 - **SocketCAN agent startup.** The agent attaches to an already-up interface and uses the kernel's existing bit timing. Agent deployment, start and stop leave the link and controller mode alone. A Listen-Only request locks software TX, with strict hardware Listen-Only available for a controller that is already silent.
 - **Remote Agent TX.** An explicit `allow_remote_tx = true` lets the desktop arm TX in ACK mode even when the configuration also includes `sw_allow_tx = false`. The desktop recognizes TX permission from older agents and shows whether software TX is currently armed.
 - Use **Add LAN / VPN** or **Add Cloud** on the Connections tab to open the corresponding remote agent profile form.

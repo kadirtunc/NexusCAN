@@ -1392,8 +1392,19 @@ token = "nxc_tok_hwlo_test_1234567890"
     }
 
     #[tokio::test]
-    async fn http_401_and_403_upgrade_rejection_terminate_agent_immediately_without_zombie() {
-        for status_code in [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED] {
+    async fn permanent_upgrade_rejection_codes_terminate_agent_immediately_without_zombie() {
+        for (status_code, header, reject_code) in [
+            (
+                StatusCode::UNAUTHORIZED,
+                "x-nexus-error-code",
+                "INVALID_OR_REVOKED_BRIDGE_TOKEN",
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "X-Nexus-Error-Code",
+                "MISSING_BRIDGE_TOKEN",
+            ),
+        ] {
             let hit_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let hit_clone = Arc::clone(&hit_counter);
 
@@ -1403,7 +1414,11 @@ token = "nxc_tok_hwlo_test_1234567890"
                     let cnt = Arc::clone(&hit_clone);
                     async move {
                         cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        (status_code, "Token revoked or deleted")
+                        (
+                            status_code,
+                            [(header, reject_code)],
+                            "Token revoked or deleted",
+                        )
                     }
                 }),
             );
@@ -1453,6 +1468,82 @@ token = "nxc_tok_hwlo_test_1234567890"
             );
 
             srv_task.abort();
+        }
+    }
+
+    /// §14.1: only a permanent code stops the agent. A DB outage (503), a bare proxy 401 and a
+    /// non-permanent 403 are retried until the cloud accepts the bridge again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_upgrade_rejections_are_retried_until_the_cloud_accepts() {
+        for (status_code, reject_code) in [
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("BRIDGE_AUTH_UNAVAILABLE"),
+            ),
+            (StatusCode::UNAUTHORIZED, None),
+            (
+                StatusCode::FORBIDDEN,
+                Some("STREAM_OWNED_BY_ANOTHER_DEVICE"),
+            ),
+        ] {
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let router = Router::new().route(
+                "/api/bridge/ws",
+                get(move |ws: WebSocketUpgrade| async move {
+                    if hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                        return ws.on_upgrade(|socket| async move {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            drop(socket);
+                        });
+                    }
+                    let mut res = status_code.into_response();
+                    if let Some(code) = reject_code {
+                        res.headers_mut()
+                            .insert("X-Nexus-Error-Code", code.parse().unwrap());
+                    }
+                    res
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cloud_url = format!("http://{}", listener.local_addr().unwrap());
+            let srv_task = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            let CliCommand::AgentRun(cli_args) = parse_cli_args([
+                "agent",
+                "run",
+                "--cloud",
+                &cloud_url,
+                "--token",
+                "nxc_tok_transient_probe",
+                "--project",
+                "proj-transient",
+                "--iface",
+                "mock0",
+                "--no-auto-sync-dbc",
+            ])
+            .unwrap() else {
+                panic!("expected AgentRun");
+            };
+            let eff_cfg = EffectiveAgentConfig::from_cli_and_optional_file(&cli_args).unwrap();
+            let handle = spawn_agent_runtime(eff_cfg).await.unwrap();
+
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(8)
+                && !handle.live_snapshot().status.cloud_connected
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let status = handle.live_snapshot().status;
+            let _ = handle.shutdown().await;
+            srv_task.abort();
+
+            assert!(
+                status.cloud_connected && !status.token_revoked,
+                "HTTP {status_code} ({reject_code:?}) must be retried"
+            );
+            assert!(status.total_frames_rx > 0, "CAN channels must stay open");
         }
     }
 

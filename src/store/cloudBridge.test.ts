@@ -188,6 +188,7 @@ define('fetch', async (url: string, init: RequestInit = {}) => {
 
 const { cloudBridgeStore } = await import('./cloudBridgeStore');
 const { databaseStore } = await import('./databaseStore');
+const { telemetryStore } = await import('./telemetryStore');
 const { version } = await import('../../package.json');
 
 const lastWs = (): FakeWebSocket => FakeWebSocket.all[FakeWebSocket.all.length - 1];
@@ -327,6 +328,79 @@ for (const msg of [
 await flush();
 assert(ipcCalls.length === 0, `accepted types -> no IPC either (${ipcCalls.join()})`);
 assert(cloudBridgeStore.getHeaderSlice().captureSuspended, 'CAPTURE_STATUS.suspended is exposed');
+
+// --- 5b. Chronological frame accounting (desktop-bridge.md 14.2) --------------------------------
+
+let perfMs = performance.now();
+performance.now = () => perfMs;
+let snapSeq = 1_000;
+let ingested = 0;
+/** One local snapshot with `n` new frames after `skipped` frames that never reached the UI. */
+const localTick = (n: number, skipped = 0): void => {
+  ingested += n + skipped;
+  snapSeq += 1;
+  telemetryStore.ingestSnapshot({
+    seq: snapSeq, timestampUs: snapSeq * 1_000, fpsRx: 0, fpsTx: 0, estimatedBusLoadPct: 0,
+    // Error frames are part of the index.
+    totalFramesRx: ingested - 1, totalFramesTx: 0, totalFramesErr: 1, droppedFrames: 0,
+    activeIdsCount: 0, decodedSignalsCount: 0, txPanicLatched: false, buses: [], frames: [],
+    recentChronological: Array.from({ length: n }, (_, i) => ({
+      timestampUs: snapSeq * 1_000 + i, busId: 0, messageKey: 'STD:0x001', arbId: 1,
+      isExtended: false, isFd: false, isTx: false, dlc: 0, rawBytes: [],
+    })),
+  });
+};
+const chronoOf = (socket: FakeWebSocket): string => {
+  const all = socket.ofType('TELEMETRY_SNAPSHOT');
+  const s = all[all.length - 1].snapshot as Json;
+  return `${String(s.chronoSeqStart)}+${(s.recentChronological as unknown[]).length} ${String(s.chronoTruncated)}`;
+};
+const expectChrono = (want: string, msg: string): void =>
+  assert(chronoOf(ws) === want, `${msg}: ${chronoOf(ws)} != ${want}`);
+const rateControl = (completeChrono: boolean): void =>
+  ws.receive({ type: 'RATE_CONTROL', targetHz: 10, reason: 'x', completeChrono });
+
+rateControl(true);
+perfMs += 1_000;
+localTick(10);
+expectChrono('0+10 false', 'first live snapshot');
+localTick(400); // Within the 10 Hz interval: accumulated, not sent.
+perfMs += 1_000;
+localTick(5);
+expectChrono('10+405 false', 'completeChrono keeps more than 320 frames');
+ws.bufferedAmount = 1_000_000;
+perfMs += 1_000;
+localTick(3, 2);
+expectChrono('10+405 false', 'full socket buffer -> nothing sent');
+ws.bufferedAmount = 0;
+perfMs += 1_000;
+localTick(1);
+expectChrono('417+4 true', 'unsent frames and the flag survive a full buffer');
+await advance(2_000);
+perfMs += 5_000;
+await advance(2_000);
+expectChrono('421+0 false', 'standby snapshot repeats no frame and does not move the index');
+perfMs += 1_000;
+localTick(2);
+expectChrono('421+2 false', 'live stream continues after standby');
+rateControl(false);
+perfMs += 1_000;
+localTick(400);
+expectChrono('503+320 true', 'normal cap is 320');
+
+rateControl(true);
+ws.drop(1006);
+await advance(5_000);
+ws = lastWs();
+await ws.open();
+expectChrono('823+0 false', 'new socket starts at the current index');
+perfMs += 1_000;
+localTick(400);
+expectChrono('903+320 true', 'completeChrono does not survive a reconnect');
+ingested = 1;
+perfMs += 1_000;
+localTick(4);
+expectChrono('1+4 true', 'counter reset is flagged');
 
 // --- 6. Capture over REST -----------------------------------------------------------------------
 
