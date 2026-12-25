@@ -81,7 +81,8 @@ pub use pipeline::{
 pub use registry::DriverRegistry;
 pub use traits::{
     AdapterCapabilities, AdapterDriver, BusHealthSnapshot, BusState, CanChannel, CanFilter,
-    ChannelConfig, DeviceDescriptor, ListenOnlyEnforcement, RemoteAgentMode,
+    ChannelConfig, DeviceDescriptor, ListenOnlyEnforcement, RemoteAgentMode, TxVerdict,
+    MAX_DEFERRED_TX,
 };
 
 #[cfg(test)]

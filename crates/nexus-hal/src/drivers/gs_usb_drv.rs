@@ -17,9 +17,9 @@ use crate::dto::{AdapterCapabilitiesDto, DeviceDescriptorDto};
 use crate::error::AdapterError;
 use crate::traits::{
     AdapterCapabilities, AdapterDriver, BusHealthSnapshot, BusState, CanChannel, CanFilter,
-    ChannelConfig, DeviceDescriptor, ListenOnlyEnforcement,
+    ChannelConfig, DeviceDescriptor, ListenOnlyEnforcement, TxVerdict, MAX_DEFERRED_TX,
 };
-use crossbeam_channel::{bounded, Receiver, TrySendError};
+use crossbeam_channel::{bounded, Receiver};
 use futures_lite::future::{block_on, or, poll_once};
 use nexus_core::{
     dlc_code_to_len, len_to_canfd_dlc_code, now_monotonic_us, BusId, RawCanFrame, EXT_CAN_ID_MASK,
@@ -27,12 +27,11 @@ use nexus_core::{
     MAX_CAN_FD_DLC, MAX_CLASSICAL_CAN_DLC, STD_CAN_ID_MASK,
 };
 use nusb::transfer::{
-    Control, ControlType, Direction, EndpointType, Queue, Recipient, RequestBuffer, ResponseBuffer,
-    TransferError,
+    Control, ControlType, Direction, EndpointType, Queue, Recipient, RequestBuffer, TransferError,
 };
 use nusb::{Device, DeviceId, DeviceInfo, Interface};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::ErrorKind;
 use std::pin::Pin;
@@ -110,6 +109,8 @@ pub const GS_CAN_FEATURE_FD: u32 = 1 << 8;
 pub const GS_CAN_FEATURE_BT_CONST_EXT: u32 = 1 << 10;
 /// Controller capability: supports bus error reporting frames (`BIT(12)`).
 pub const GS_CAN_FEATURE_BERR_REPORTING: u32 = 1 << 12;
+/// The TX echo reports whether the frame made it onto the bus.
+pub const GS_CAN_FEATURE_TX_CONFIRMATION: u32 = 1 << 28;
 
 /// Mode flag: hardware passive Listen-Only mode (`BIT(0)`).
 pub const GS_CAN_MODE_LISTEN_ONLY: u32 = 1 << 0;
@@ -119,6 +120,9 @@ pub const GS_CAN_MODE_HW_TIMESTAMP: u32 = 1 << 4;
 pub const GS_CAN_MODE_FD: u32 = 1 << 8;
 /// Mode flag: enable bus error reporting (`BIT(12)`).
 pub const GS_CAN_MODE_BERR_REPORTING: u32 = 1 << 12;
+pub const GS_CAN_MODE_TX_CONFIRMATION: u32 = 1 << 28;
+/// Echo `flags` bit (only with `TX_CONFIRMATION`): not transmitted, reason in `data[0]`.
+pub const GS_CAN_FLAG_TX_FAILED: u8 = 1 << 7;
 
 /// `gs_host_frame.echo_id` marker indicating a true RX frame received from the CAN bus (`0xFFFF_FFFF`).
 pub const GS_USB_ECHO_ID_RX: u32 = 0xFFFF_FFFF;
@@ -145,7 +149,8 @@ pub const GS_MAX_WIRE_FRAME_LEN: usize = 80;
 const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
 const RX_RING_CAPACITY: usize = 8_192;
 const RX_INFLIGHT_URBS: usize = 8;
-const TX_BUFFER_POOL_CAP: usize = 16;
+// Above MAX_DEFERRED_TX: an echo can free its slot before the URB completion was reaped.
+const TX_BUFFER_POOL_CAP: usize = 20;
 const MAX_MULTI_CHANNELS: usize = 4;
 
 /// Returns `(vendor_name, product_name)` if `(vid, pid)` is a supported `gs_usb` / `candleLight` adapter.
@@ -559,7 +564,7 @@ pub enum GsDecodedPacket {
         overflow: bool,
         raw_hw_ts_us: Option<u32>,
     },
-    /// Firmware TX completion echo (`echo_id != 0xFFFF_FFFF`), skipped on RX path to prevent self-duplication.
+    /// Firmware TX completion echo (`echo_id != 0xFFFF_FFFF`): the TX verdict, never an RX frame.
     TxEcho { channel: u8, echo_id: u32 },
 }
 
@@ -787,10 +792,22 @@ impl Future for ShutdownWait<'_> {
 // Multi-Channel Shared USB Interface Demux (`0..=icount`)
 // =============================================================================
 
+/// RX ring entry: bus order between received frames and TX echoes is kept.
+#[derive(Clone, Copy)]
+enum RxItem {
+    Frame(RawCanFrame),
+    Echo {
+        echo_id: u32,
+        timestamp_us: u64,
+        failure: Option<&'static str>,
+    },
+}
+
 struct ChannelRxSlot {
     bus_id: BusId,
     hw_ts_enabled: bool,
-    sender: crossbeam_channel::Sender<RawCanFrame>,
+    tx_confirmation: bool,
+    sender: crossbeam_channel::Sender<RxItem>,
     bus_state: Arc<AtomicU8>,
     tx_errors: Arc<AtomicU32>,
     rx_errors: Arc<AtomicU32>,
@@ -1079,7 +1096,6 @@ fn run_gs_usb_bulk_in_worker(
             Ok(()) => {
                 let data = &completion.data;
                 if data.len() >= 20 {
-                    let mono_us = now_monotonic_us().max(1);
                     let raw_ch = usize::from(data[9]);
                     let slot_idx = if num_channels <= 1 {
                         0
@@ -1089,44 +1105,12 @@ fn run_gs_usb_bulk_in_worker(
 
                     let guard = slots.lock();
                     if let Some(slot) = guard[slot_idx].as_ref() {
-                        if let Some(GsDecodedPacket::RxFrame {
-                            mut frame,
-                            overflow,
-                            raw_hw_ts_us,
-                            ..
-                        }) = decode_gs_host_frame(data, slot.bus_id, slot.hw_ts_enabled, mono_us)
-                        {
-                            if let Some(ts32) = raw_hw_ts_us {
-                                let prev = last_ts32[slot_idx];
-                                if prev > 0xC000_0000 && ts32 < 0x4000_0000 {
-                                    wrap_high[slot_idx] =
-                                        wrap_high[slot_idx].saturating_add(1u64 << 32);
-                                }
-                                last_ts32[slot_idx] = ts32;
-                                frame.timestamp_us = (wrap_high[slot_idx] | u64::from(ts32)).max(1);
-                            }
-
-                            if overflow {
-                                slot.rx_errors.fetch_add(1, Ordering::Relaxed);
-                            }
-
-                            if frame.is_error() {
-                                update_health_from_gs_error_frame(
-                                    &frame,
-                                    &slot.bus_state,
-                                    &slot.tx_errors,
-                                    &slot.rx_errors,
-                                );
-                            }
-
-                            match slot.sender.try_send(frame) {
-                                Ok(()) => {}
-                                Err(TrySendError::Full(_)) => {
-                                    slot.rx_errors.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(TrySendError::Disconnected(_)) => {}
-                            }
-                        }
+                        deliver_bulk_in_packet(
+                            data,
+                            slot,
+                            &mut last_ts32[slot_idx],
+                            &mut wrap_high[slot_idx],
+                        );
                     }
                 }
 
@@ -1168,6 +1152,75 @@ fn run_gs_usb_bulk_in_worker(
     }
 
     in_queue.cancel_all();
+}
+
+/// Decodes one Bulk IN packet into the channel's RX ring (no allocation).
+fn deliver_bulk_in_packet(
+    data: &[u8],
+    slot: &ChannelRxSlot,
+    last_ts32: &mut u32,
+    wrap_high: &mut u64,
+) {
+    let mono_us = now_monotonic_us().max(1);
+    match decode_gs_host_frame(data, slot.bus_id, slot.hw_ts_enabled, mono_us) {
+        Some(GsDecodedPacket::TxEcho { echo_id, .. }) if echo_id < MAX_DEFERRED_TX as u32 => {
+            let failed = slot.tx_confirmation && (data[10] & GS_CAN_FLAG_TX_FAILED) != 0;
+            // RX frames stop at RX_RING_CAPACITY, so the cells above it are free for echoes.
+            // Host time only: an echo's device timestamp would fake a 32-bit wrap.
+            let _ = slot.sender.try_send(RxItem::Echo {
+                echo_id,
+                timestamp_us: mono_us,
+                failure: failed.then(|| tx_failure_reason(data[12])),
+            });
+        }
+        Some(GsDecodedPacket::RxFrame {
+            mut frame,
+            overflow,
+            raw_hw_ts_us,
+            ..
+        }) => {
+            if let Some(ts32) = raw_hw_ts_us {
+                if *last_ts32 > 0xC000_0000 && ts32 < 0x4000_0000 {
+                    *wrap_high = wrap_high.saturating_add(1u64 << 32);
+                }
+                *last_ts32 = ts32;
+                frame.timestamp_us = (*wrap_high | u64::from(ts32)).max(1);
+            }
+
+            if overflow {
+                slot.rx_errors.fetch_add(1, Ordering::Relaxed);
+            }
+
+            if frame.is_error() {
+                update_health_from_gs_error_frame(
+                    &frame,
+                    &slot.bus_state,
+                    &slot.tx_errors,
+                    &slot.rx_errors,
+                );
+            }
+
+            if slot.sender.len() >= RX_RING_CAPACITY {
+                slot.rx_errors.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let _ = slot.sender.try_send(RxItem::Frame(frame));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tx_failure_reason(code: u8) -> &'static str {
+    match code {
+        1 => "adapter gave up transmitting the frame",
+        2 => "adapter is bus-off; frame not transmitted",
+        3 => "adapter cancelled the frame",
+        4 => "adapter could not verify the transmission",
+        5 => "arbitration lost; frame not transmitted",
+        6 => "adapter reported a transmit error",
+        7 => "adapter cancelled the frame (it may already be on the bus)",
+        _ => "adapter reported an unknown transmit failure",
+    }
 }
 
 #[inline]
@@ -1325,6 +1378,46 @@ fn format_platform_usb_claim_error(
 // Active `GsUsbChannel` Implementing `CanChannel`
 // =============================================================================
 
+/// Bulk OUT endpoint; the fake device stands in for it in tests.
+enum TxPipe {
+    Usb(Queue<Vec<u8>>),
+    #[cfg(test)]
+    Fake(fake_dev::FakePipe),
+}
+
+impl TxPipe {
+    fn submit(&mut self, buf: Vec<u8>) {
+        match self {
+            Self::Usb(q) => q.submit(buf),
+            #[cfg(test)]
+            Self::Fake(f) => f.submit(buf),
+        }
+    }
+
+    /// Next finished URB, without blocking.
+    fn try_complete(&mut self) -> Option<(Result<(), TransferError>, Vec<u8>)> {
+        match self {
+            Self::Usb(q) => {
+                if q.pending() == 0 {
+                    return None;
+                }
+                let comp = block_on(poll_once(q.next_complete()))?;
+                Some((comp.status, comp.data.reuse()))
+            }
+            #[cfg(test)]
+            Self::Fake(f) => f.try_complete(),
+        }
+    }
+
+    fn cancel_all(&mut self) {
+        match self {
+            Self::Usb(q) => q.cancel_all(),
+            #[cfg(test)]
+            Self::Fake(_) => {}
+        }
+    }
+}
+
 /// Pure-Rust hot-path `gs_usb` / `candleLight` USB CAN / CAN-FD channel.
 pub struct GsUsbChannel {
     descriptor: DeviceDescriptor,
@@ -1334,9 +1427,15 @@ pub struct GsUsbChannel {
     listen_only_enforcement: ListenOnlyEnforcement,
     supports_fd: bool,
     closed: bool,
-    rx_receiver: Receiver<RawCanFrame>,
-    out_queue: Option<Queue<Vec<u8>>>,
+    rx_receiver: Receiver<RxItem>,
+    out_queue: Option<TxPipe>,
     free_tx_bufs: Vec<Vec<u8>>,
+    /// Bit n: TX slot n (`echo_id` n) awaits its echo.
+    busy: u16,
+    slot_seq: [u32; MAX_DEFERRED_TX],
+    /// `(slot, seq)` per submitted URB, in completion order: which frame a failed URB carried.
+    tx_order: VecDeque<(u8, u32)>,
+    verdicts: VecDeque<TxVerdict>,
     filters: Vec<CanFilter>,
     bus_state: Arc<AtomicU8>,
     tx_errors: Arc<AtomicU32>,
@@ -1470,6 +1569,10 @@ impl GsUsbChannel {
         if (bt_caps.feature & GS_CAN_FEATURE_BERR_REPORTING) != 0 {
             mode_flags |= GS_CAN_MODE_BERR_REPORTING;
         }
+        let tx_confirmation = (bt_caps.feature & GS_CAN_FEATURE_TX_CONFIRMATION) != 0;
+        if tx_confirmation {
+            mode_flags |= GS_CAN_MODE_TX_CONFIRMATION;
+        }
 
         let mut start_mode = [0u8; 8];
         start_mode[0..4].copy_from_slice(&GS_CAN_MODE_START.to_le_bytes());
@@ -1487,7 +1590,7 @@ impl GsUsbChannel {
             ))
         })?;
 
-        let (rx_tx, rx_rx) = bounded::<RawCanFrame>(RX_RING_CAPACITY);
+        let (rx_tx, rx_rx) = bounded::<RxItem>(RX_RING_CAPACITY + MAX_DEFERRED_TX);
         let bus_state = Arc::new(AtomicU8::new(BusState::Active.to_u8()));
         let tx_errors = Arc::new(AtomicU32::new(0));
         let rx_errors = Arc::new(AtomicU32::new(0));
@@ -1495,6 +1598,7 @@ impl GsUsbChannel {
         shared.slots.lock()[usize::from(hw_channel_index)] = Some(ChannelRxSlot {
             bus_id: config.bus_id,
             hw_ts_enabled,
+            tx_confirmation,
             sender: rx_tx,
             bus_state: Arc::clone(&bus_state),
             tx_errors: Arc::clone(&tx_errors),
@@ -1546,8 +1650,12 @@ impl GsUsbChannel {
             supports_fd: enable_fd_hw,
             closed: false,
             rx_receiver: rx_rx,
-            out_queue: Some(out_queue),
+            out_queue: Some(TxPipe::Usb(out_queue)),
             free_tx_bufs,
+            busy: 0,
+            slot_seq: [0; MAX_DEFERRED_TX],
+            tx_order: VecDeque::with_capacity(TX_BUFFER_POOL_CAP),
+            verdicts: VecDeque::with_capacity(MAX_DEFERRED_TX),
             filters: Vec::new(),
             bus_state,
             tx_errors,
@@ -1570,38 +1678,75 @@ impl GsUsbChannel {
     }
 
     fn reap_completed_tx_nonblocking(&mut self) {
-        let Some(out_q) = self.out_queue.as_mut() else {
-            return;
-        };
-        while out_q.pending() > 0 {
-            let Some(comp) = block_on(poll_once(out_q.next_complete())) else {
-                break;
-            };
-            Self::record_tx_completion(
-                comp,
-                &self.tx_errors,
-                &self.bus_state,
-                &mut self.free_tx_bufs,
-            );
+        while let Some((status, buf)) = self.out_queue.as_mut().and_then(TxPipe::try_complete) {
+            let submitted = self.tx_order.pop_front();
+            if let Err(err) = status {
+                self.tx_errors.fetch_add(1, Ordering::Relaxed);
+                if err == TransferError::Disconnected {
+                    self.bus_state
+                        .store(BusState::Disconnected.to_u8(), Ordering::Release);
+                }
+                // No echo will follow: free the slot and report the frame as failed.
+                if let Some((slot, seq)) = submitted {
+                    if self.slot_seq[usize::from(slot)] == seq {
+                        self.finish_slot(
+                            u32::from(slot),
+                            now_monotonic_us().max(1),
+                            Some("USB bulk OUT transfer failed"),
+                        );
+                    }
+                }
+            }
+            if self.free_tx_bufs.len() < TX_BUFFER_POOL_CAP {
+                self.free_tx_bufs.push(buf);
+            }
         }
     }
 
-    fn record_tx_completion(
-        comp: nusb::transfer::Completion<ResponseBuffer>,
-        tx_errors: &AtomicU32,
-        bus_state: &AtomicU8,
-        free_tx_bufs: &mut Vec<Vec<u8>>,
-    ) {
-        if let Err(err) = comp.status {
-            tx_errors.fetch_add(1, Ordering::Relaxed);
-            if err == TransferError::Disconnected {
-                bus_state.store(BusState::Disconnected.to_u8(), Ordering::Release);
+    /// Frees a busy slot and queues its verdict; `false` for an idle or unknown slot.
+    fn finish_slot(&mut self, slot: u32, timestamp_us: u64, failure: Option<&'static str>) -> bool {
+        if slot >= MAX_DEFERRED_TX as u32 || self.busy & (1 << slot) == 0 {
+            return false;
+        }
+        self.busy &= !(1 << slot);
+        // Bounded even if nobody drains (plain `send_frame` callers).
+        if self.verdicts.len() == MAX_DEFERRED_TX {
+            self.verdicts.pop_front();
+        }
+        self.verdicts.push_back(TxVerdict {
+            slot: slot as u8,
+            timestamp_us,
+            failure,
+        });
+        true
+    }
+
+    /// Consumes one ring item; `true` when a pending TX echo ends the batch.
+    fn accept_rx_item(
+        &mut self,
+        item: RxItem,
+        out_batch: &mut [RawCanFrame],
+        count: &mut usize,
+    ) -> bool {
+        match item {
+            RxItem::Frame(frame) => {
+                if self.matches_filters(&frame) {
+                    out_batch[*count] = frame;
+                    *count += 1;
+                }
+                false
             }
+            RxItem::Echo {
+                echo_id,
+                timestamp_us,
+                failure,
+            } => self.finish_slot(echo_id, timestamp_us, failure),
         }
-        let recycled = comp.data.reuse();
-        if free_tx_bufs.len() < TX_BUFFER_POOL_CAP {
-            free_tx_bufs.push(recycled);
-        }
+    }
+
+    fn free_slot(&self) -> Option<usize> {
+        let slot = (!self.busy).trailing_zeros() as usize;
+        (slot < MAX_DEFERRED_TX).then_some(slot)
     }
 }
 
@@ -1658,10 +1803,9 @@ impl CanChannel for GsUsbChannel {
         // 1. Drain any immediately ready frames first
         while count < out_batch.len() {
             match self.rx_receiver.try_recv() {
-                Ok(frame) => {
-                    if self.matches_filters(&frame) {
-                        out_batch[count] = frame;
-                        count += 1;
+                Ok(item) => {
+                    if self.accept_rx_item(item, out_batch, &mut count) {
+                        return Ok(count);
                     }
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
@@ -1684,9 +1828,8 @@ impl CanChannel for GsUsbChannel {
         let wait_dur = Duration::from_millis(u64::from(timeout_ms.min(20)));
         match self.rx_receiver.recv_timeout(wait_dur) {
             Ok(first) => {
-                if self.matches_filters(&first) {
-                    out_batch[0] = first;
-                    count = 1;
+                if self.accept_rx_item(first, out_batch, &mut count) {
+                    return Ok(count);
                 }
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => return Ok(0),
@@ -1701,10 +1844,9 @@ impl CanChannel for GsUsbChannel {
         // 3. Burst-drain remaining queued frames up to `out_batch.len()`
         while count < out_batch.len() {
             match self.rx_receiver.try_recv() {
-                Ok(frame) => {
-                    if self.matches_filters(&frame) {
-                        out_batch[count] = frame;
-                        count += 1;
+                Ok(item) => {
+                    if self.accept_rx_item(item, out_batch, &mut count) {
+                        break;
                     }
                 }
                 Err(_) => break,
@@ -1715,6 +1857,10 @@ impl CanChannel for GsUsbChannel {
     }
 
     fn send_frame(&mut self, frame: &RawCanFrame) -> Result<(), AdapterError> {
+        self.send_frame_deferred(frame).map(|_| ())
+    }
+
+    fn send_frame_deferred(&mut self, frame: &RawCanFrame) -> Result<Option<u8>, AdapterError> {
         if self.closed {
             return Err(AdapterError::ChannelClosed);
         }
@@ -1728,43 +1874,32 @@ impl CanChannel for GsUsbChannel {
             ));
         }
 
+        // Never wait here: this runs on the bus-io thread. URBs are reaped in `recv_batch` only,
+        // so a slot freed by a URB error cannot be reused before its verdict was taken.
+        let no_slot =
+            || AdapterError::Driver("gs_usb: TX queue full, awaiting adapter echo".into());
+        let slot = self.free_slot().ok_or_else(no_slot)?;
         let mut wire_stack = [0u8; GS_MAX_WIRE_FRAME_LEN];
-        let wire_len = encode_gs_host_frame(frame, self.hw_channel_index, 0, &mut wire_stack)?;
-
-        self.reap_completed_tx_nonblocking();
-
-        // If all 16 pre-allocated TX URBs are currently in-flight on the USB controller, await one completion
-        if self.free_tx_bufs.is_empty() {
-            let maybe_comp = if let Some(out_q) = self.out_queue.as_mut() {
-                if out_q.pending() > 0 {
-                    Some(block_on(out_q.next_complete()))
-                } else {
-                    None
-                }
-            } else {
-                return Err(AdapterError::ChannelClosed);
-            };
-
-            if let Some(comp) = maybe_comp {
-                Self::record_tx_completion(
-                    comp,
-                    &self.tx_errors,
-                    &self.bus_state,
-                    &mut self.free_tx_bufs,
-                );
-            }
-        }
-
-        let mut tx_buf = self
-            .free_tx_bufs
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(GS_MAX_WIRE_FRAME_LEN));
+        let wire_len =
+            encode_gs_host_frame(frame, self.hw_channel_index, slot as u32, &mut wire_stack)?;
+        let out_q = self.out_queue.as_mut().ok_or(AdapterError::ChannelClosed)?;
+        let mut tx_buf = self.free_tx_bufs.pop().ok_or_else(no_slot)?;
         tx_buf.clear();
         tx_buf.extend_from_slice(&wire_stack[..wire_len]);
-
-        let out_q = self.out_queue.as_mut().ok_or(AdapterError::ChannelClosed)?;
         out_q.submit(tx_buf);
-        Ok(())
+        self.busy |= 1 << slot;
+        self.slot_seq[slot] = self.slot_seq[slot].wrapping_add(1);
+        self.tx_order.push_back((slot as u8, self.slot_seq[slot]));
+        Ok(Some(slot as u8))
+    }
+
+    fn tx_ready(&self) -> bool {
+        // Closed: let the request through so it is rejected instead of queued.
+        self.closed || (self.free_slot().is_some() && !self.free_tx_bufs.is_empty())
+    }
+
+    fn take_tx_verdict(&mut self) -> Option<TxVerdict> {
+        self.verdicts.pop_front()
     }
 
     fn set_filters(&mut self, filters: &[CanFilter]) -> Result<(), AdapterError> {
@@ -2397,6 +2532,155 @@ fn resolve_gs_usb_target<'a>(
     Ok((&units[unit_idx], hw_ch, flat_logical_idx))
 }
 
+/// Scripted stand-in for the USB device. Its packets take the real worker's decode path into a
+/// real [`GsUsbChannel`].
+#[cfg(test)]
+pub(crate) mod fake_dev {
+    use super::*;
+
+    /// Device-side TX queue; frames beyond it are dropped silently.
+    const DEVICE_QUEUE: usize = 64;
+
+    pub(crate) struct FakeDevice {
+        pub(crate) slot_tx_confirmation: bool,
+        /// URBs finish (successfully) as soon as they are submitted.
+        pub(crate) complete_urbs: bool,
+        pub(crate) fail_urbs: bool,
+        /// Wire frames submitted by the host.
+        pub(crate) submitted: Vec<Vec<u8>>,
+        /// Wire frames that made it onto the bus.
+        pub(crate) on_bus: Vec<Vec<u8>>,
+        pub(crate) max_outstanding: usize,
+        outstanding: usize,
+        queue: VecDeque<Vec<u8>>,
+        stuck_urbs: Vec<Vec<u8>>,
+        completions: VecDeque<(Result<(), TransferError>, Vec<u8>)>,
+        slot: ChannelRxSlot,
+    }
+
+    impl FakeDevice {
+        pub(crate) fn deliver(&mut self, wire: &[u8]) {
+            self.slot.tx_confirmation = self.slot_tx_confirmation;
+            deliver_bulk_in_packet(wire, &self.slot, &mut 0, &mut 0);
+        }
+
+        /// A frame arrives from the bus.
+        pub(crate) fn receive(&mut self, frame: &RawCanFrame) {
+            let mut wire = [0u8; GS_MAX_WIRE_FRAME_LEN];
+            let n = encode_gs_host_frame(frame, 0, GS_USB_ECHO_ID_RX, &mut wire).unwrap();
+            self.deliver(&wire[..n]);
+        }
+
+        /// Sends the oldest queued frame and echoes it; `failure` sets `TX_FAILED` + reason.
+        pub(crate) fn transmit_one(&mut self, failure: Option<u8>) -> bool {
+            let Some(mut wire) = self.queue.pop_front() else {
+                return false;
+            };
+            self.outstanding -= 1;
+            self.on_bus.push(wire.clone());
+            if let Some(code) = failure {
+                wire[10] |= GS_CAN_FLAG_TX_FAILED;
+                wire[12] = code;
+            }
+            self.deliver(&wire);
+            true
+        }
+
+        /// Sends the oldest queued frame, but its echo is lost on the way to the host.
+        pub(crate) fn transmit_one_losing_echo(&mut self) {
+            let wire = self.queue.pop_front().expect("queued frame");
+            self.outstanding -= 1;
+            self.on_bus.push(wire);
+        }
+    }
+
+    pub(crate) struct FakePipe(Arc<Mutex<FakeDevice>>);
+
+    impl FakePipe {
+        pub(super) fn submit(&mut self, buf: Vec<u8>) {
+            let mut dev = self.0.lock();
+            dev.submitted.push(buf.clone());
+            if dev.fail_urbs {
+                dev.completions.push_back((Err(TransferError::Fault), buf));
+                return;
+            }
+            if dev.queue.len() < DEVICE_QUEUE {
+                dev.queue.push_back(buf.clone());
+                dev.outstanding += 1;
+                dev.max_outstanding = dev.max_outstanding.max(dev.outstanding);
+            }
+            if dev.complete_urbs {
+                dev.completions.push_back((Ok(()), buf));
+            } else {
+                dev.stuck_urbs.push(buf);
+            }
+        }
+
+        pub(super) fn try_complete(&mut self) -> Option<(Result<(), TransferError>, Vec<u8>)> {
+            self.0.lock().completions.pop_front()
+        }
+    }
+
+    pub(crate) fn open() -> (GsUsbChannel, Arc<Mutex<FakeDevice>>) {
+        let (rx_tx, rx_rx) = bounded::<RxItem>(RX_RING_CAPACITY + MAX_DEFERRED_TX);
+        let bus_state = Arc::new(AtomicU8::new(BusState::Active.to_u8()));
+        let tx_errors = Arc::new(AtomicU32::new(0));
+        let rx_errors = Arc::new(AtomicU32::new(0));
+        let dev = Arc::new(Mutex::new(FakeDevice {
+            slot_tx_confirmation: false,
+            complete_urbs: true,
+            fail_urbs: false,
+            submitted: Vec::new(),
+            on_bus: Vec::new(),
+            max_outstanding: 0,
+            outstanding: 0,
+            queue: VecDeque::new(),
+            stuck_urbs: Vec::new(),
+            completions: VecDeque::new(),
+            slot: ChannelRxSlot {
+                bus_id: 0,
+                hw_ts_enabled: false,
+                tx_confirmation: false,
+                sender: rx_tx,
+                bus_state: Arc::clone(&bus_state),
+                tx_errors: Arc::clone(&tx_errors),
+                rx_errors: Arc::clone(&rx_errors),
+            },
+        }));
+        let channel = GsUsbChannel {
+            descriptor: GsUsbDriver::descriptor_for_channel("0"),
+            shared: None,
+            hw_channel_index: 0,
+            listen_only: false,
+            listen_only_enforcement: ListenOnlyEnforcement::SoftwareOnly,
+            supports_fd: false,
+            closed: false,
+            rx_receiver: rx_rx,
+            out_queue: Some(TxPipe::Fake(FakePipe(Arc::clone(&dev)))),
+            free_tx_bufs: (0..TX_BUFFER_POOL_CAP)
+                .map(|_| Vec::with_capacity(GS_MAX_WIRE_FRAME_LEN))
+                .collect(),
+            busy: 0,
+            slot_seq: [0; MAX_DEFERRED_TX],
+            tx_order: VecDeque::with_capacity(TX_BUFFER_POOL_CAP),
+            verdicts: VecDeque::with_capacity(MAX_DEFERRED_TX),
+            filters: Vec::new(),
+            bus_state,
+            tx_errors,
+            rx_errors,
+        };
+        (channel, dev)
+    }
+
+    pub(crate) fn frame(id: u32, data: &[u8]) -> RawCanFrame {
+        let mut f = RawCanFrame::zeroed();
+        f.arb_id = id;
+        f.dlc = data.len() as u8;
+        f.data[..data.len()].copy_from_slice(data);
+        f
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2555,5 +2839,57 @@ mod tests {
             resolve_gs_usb_candidate(&candidates, "2").unwrap(),
             (1, 0, 2)
         );
+    }
+
+    /// T8: a full RX ring must not cost a TX echo.
+    #[test]
+    fn echo_survives_full_rx_ring() {
+        let (mut ch, dev) = fake_dev::open();
+        assert!(
+            matches!(ch.send_frame_deferred(&fake_dev::frame(0x10, &[1])), Ok(Some(s)) if s == 0)
+        );
+        {
+            let mut dev = dev.lock();
+            for _ in 0..RX_RING_CAPACITY + 5 {
+                dev.receive(&fake_dev::frame(0x200, &[2]));
+            }
+            assert!(dev.transmit_one(None));
+        }
+        assert_eq!(ch.health().rx_error_count, 5);
+
+        let mut batch = [RawCanFrame::zeroed(); 256];
+        let mut rx = 0;
+        let verdict = loop {
+            let n = ch.recv_batch(&mut batch, 0).unwrap();
+            rx += n;
+            if let Some(v) = ch.take_tx_verdict() {
+                break v;
+            }
+            assert!(n > 0, "echo lost");
+        };
+        assert_eq!((verdict.slot, verdict.failure), (0, None));
+        assert_eq!(rx, RX_RING_CAPACITY);
+    }
+
+    /// Slots: lowest free first, no waiting when full, stray and duplicate echoes ignored.
+    #[test]
+    fn tx_slots_fill_without_blocking_and_ignore_stray_echoes() {
+        let (mut ch, dev) = fake_dev::open();
+        let f = fake_dev::frame(0x10, &[1]);
+        for slot in 0..MAX_DEFERRED_TX as u8 {
+            assert!(ch.tx_ready());
+            assert!(matches!(ch.send_frame_deferred(&f), Ok(Some(s)) if s == slot));
+        }
+        assert!(!ch.tx_ready());
+        assert!(ch.send_frame(&f).is_err());
+        assert!(dev.lock().transmit_one(None));
+        let echoed = dev.lock().on_bus[0].clone();
+        let mut batch = [RawCanFrame::zeroed(); 4];
+        assert!(matches!(ch.recv_batch(&mut batch, 0), Ok(0)));
+        assert_eq!(ch.take_tx_verdict().map(|v| v.slot), Some(0));
+        dev.lock().deliver(&echoed);
+        assert!(matches!(ch.recv_batch(&mut batch, 0), Ok(0)));
+        assert_eq!(ch.take_tx_verdict(), None);
+        assert!(matches!(ch.send_frame_deferred(&f), Ok(Some(s)) if s == 0));
     }
 }

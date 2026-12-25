@@ -102,6 +102,20 @@ impl ListenOnlyEnforcement {
     }
 }
 
+/// Upper bound of frames a deferred-TX driver may have awaiting a verdict.
+pub const MAX_DEFERRED_TX: usize = 10;
+
+/// Outcome of a frame accepted by `send_frame_deferred` with `Some(slot)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxVerdict {
+    /// `< MAX_DEFERRED_TX`
+    pub slot: u8,
+    /// Host monotonic time the adapter echo reached the driver.
+    pub timestamp_us: u64,
+    /// `None` = confirmed.
+    pub failure: Option<&'static str>,
+}
+
 /// Low-overhead snapshot of CAN controller health counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BusHealthSnapshot {
@@ -174,6 +188,24 @@ pub trait CanChannel: Send {
     ///
     /// Must return [`AdapterError::ListenOnlyMode`] if the channel was opened with `listen_only = true`.
     fn send_frame(&mut self, frame: &RawCanFrame) -> Result<(), AdapterError>;
+
+    /// Like [`Self::send_frame`], for drivers that learn the outcome later. `Some(slot)`: the
+    /// result arrives through [`Self::take_tx_verdict`]. `None`: the return value is the result.
+    fn send_frame_deferred(&mut self, frame: &RawCanFrame) -> Result<Option<u8>, AdapterError> {
+        self.send_frame(frame).map(|()| None)
+    }
+
+    /// `false`: no free TX slot, do not hand the channel another frame.
+    fn tx_ready(&self) -> bool {
+        true
+    }
+
+    /// Next deferred TX outcome. `recv_batch` stops at an adapter echo and returns the frames
+    /// collected before it (possibly none), so the caller processes the batch first and then
+    /// drains verdicts; this keeps bus order between confirmations and RX.
+    fn take_tx_verdict(&mut self) -> Option<TxVerdict> {
+        None
+    }
 
     /// Applies hardware/kernel acceptance filters (`empty` = accept all frames).
     fn set_filters(&mut self, filters: &[CanFilter]) -> Result<(), AdapterError>;

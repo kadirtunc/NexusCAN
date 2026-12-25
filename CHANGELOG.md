@@ -25,6 +25,7 @@ release and the app shows this file under **Help → Changelog**.
 - **Agent: less data on reconnect.** The agent sends its signal database to the cloud only when the cloud does not already have that exact file.
 
 ### Fixed
+- **gs_usb / candleLight transmit reliability.** A frame is now reported as sent only after the adapter confirms it, so fast transfers such as UDS flashing no longer lose frames silently. A bus that does not acknowledge no longer freezes reception, Panic Stop or disconnect: unconfirmed frames report an error instead.
 - **Agent: cloud outages no longer stop it.** The agent stops for good only when the cloud reports a missing, invalid or revoked device token. Any other refusal, such as a proxy error or a cloud database outage, is retried.
 - **Cloud bridge: complete frame stream from the desktop.** Frames waiting for a slow connection are kept and sent later. Each update carries its position in the stream and says when frames were left out.
 - **SocketCAN agent startup.** The agent attaches to an already-up interface and uses the kernel's existing bit timing. Agent deployment, start and stop leave the link and controller mode alone. A Listen-Only request locks software TX, with strict hardware Listen-Only available for a controller that is already silent.

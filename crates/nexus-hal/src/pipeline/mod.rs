@@ -35,7 +35,7 @@ use crate::storage::{
     MAX_IPC_DB_TOTAL_BYTES, MAX_LISTED_ENTRIES, MAX_PROJECT_FILE_BYTES,
 };
 use crate::traits::{
-    BusState, CanChannel, DeviceDescriptor, ListenOnlyEnforcement, RemoteAgentMode,
+    BusState, CanChannel, DeviceDescriptor, ListenOnlyEnforcement, RemoteAgentMode, MAX_DEFERRED_TX,
 };
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, STANDARD_NO_PAD as BASE64_NO_PAD};
 use base64::Engine as _;
@@ -2105,12 +2105,13 @@ impl PipelineEngine {
             })
             .map_err(|_| HalError::BusNotConnected(bus_id))?;
 
-        match ack_rx.recv_timeout(Duration::from_millis(50)) {
+        match ack_rx.recv_timeout(UI_TX_ACK_TIMEOUT) {
             Ok(Ok(())) => {}
             Ok(Err(adapter_err)) => return Err(HalError::Adapter(adapter_err)),
             Err(_) => {
                 return Err(HalError::Adapter(AdapterError::Driver(
-                    "Timed out waiting for bus I/O thread TX completion".to_string(),
+                    "Timed out waiting for TX confirmation; the frame may still be sent"
+                        .to_string(),
                 )))
             }
         }
@@ -2294,12 +2295,13 @@ impl PipelineEngine {
             })
             .map_err(|_| HalError::BusNotConnected(bus_id))?;
 
-        match ack_rx.recv_timeout(Duration::from_millis(50)) {
+        match ack_rx.recv_timeout(UI_TX_ACK_TIMEOUT) {
             Ok(Ok(())) => {}
             Ok(Err(adapter_err)) => return Err(HalError::Adapter(adapter_err)),
             Err(_) => {
                 return Err(HalError::Adapter(AdapterError::Driver(
-                    "Timed out waiting for bus I/O thread TX completion".to_string(),
+                    "Timed out waiting for TX confirmation; the frame may still be sent"
+                        .to_string(),
                 )))
             }
         }
@@ -3286,7 +3288,9 @@ pub const TX_IN_FLIGHT_TIMEOUT_PREFIX: &str = "TX_IN_FLIGHT_TIMEOUT:";
 /// Upper bound Panic Stop / disarm / reset session wait for a driver write that passed the
 /// bus-io gate before them. Built-in drivers stay far below it: SocketCAN sockets are
 /// non-blocking (`EAGAIN`/`ENOBUFS` returns immediately), mock is a `try_send`, and SLCAN
-/// `write_all` is bounded by the serial port timeout (1..=10 ms per partial write).
+/// `write_all` is bounded by the serial port timeout (1..=10 ms per partial write). `gs_usb`
+/// only queues a USB transfer and fails at once when all its TX slots await an echo; the barrier
+/// covers that host write, not frames already queued inside the adapter.
 pub const TX_QUIESCE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// RAII half of the bus-io write barrier: `fetch_add` on creation (BEFORE the gate loads),
@@ -3484,6 +3488,97 @@ fn adapter_error_to_reject(err: &AdapterError) -> DiagTxReject {
     }
 }
 
+/// Longest the bus-io thread lets a deferred TX frame go without a verdict before telling its
+/// owner it failed (below the protocol layer's 1 s TX confirmation timeout).
+const TX_VERDICT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long UI TX commands wait for the verdict (no lock is held meanwhile).
+const UI_TX_ACK_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// A frame the driver accepted and whose verdict is outstanding.
+struct PendingTx {
+    req: TxDispatchRequest,
+    sent_at: Instant,
+    /// The owner already got the timeout error; the slot stays occupied until the echo.
+    expired: bool,
+}
+
+/// `Ok`: the frame went out (`Some` = adapter echo time).
+type TxOutcome = Result<Option<u64>, (DiagTxReject, Option<AdapterError>)>;
+
+/// The one place a TX outcome is applied: counter, trace echo, taps, ack.
+#[allow(clippy::too_many_arguments)]
+fn finish_tx(
+    bus_id: BusId,
+    req: &TxDispatchRequest,
+    outcome: TxOutcome,
+    report_owner: bool,
+    taps: &mut TapTable,
+    frame_tx: &Sender<RawCanFrame>,
+    dropped_frames: &AtomicU64,
+    pending_echoes: &mut echo_suppress::PendingEchoes,
+    driver_has_self_loopback: bool,
+) {
+    let origin_idx = match req.origin {
+        TxOrigin::Other => None,
+        TxOrigin::Tap { slot, gen } => taps.lookup(slot, gen),
+    };
+    match outcome {
+        Ok(confirmed_us) => {
+            if let Some(ref counter) = req.hw_tx_counter {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut tx_echo = req.frame.with_flags(nexus_core::FLAG_TX);
+            tx_echo.bus_id = bus_id;
+            if let Some(us) = confirmed_us {
+                tx_echo.timestamp_us = us;
+            } else if tx_echo.timestamp_us == 0 || origin_idx.is_some() {
+                tx_echo.timestamp_us = now_monotonic_us().max(1);
+            }
+            if driver_has_self_loopback && req.suppress_echo {
+                pending_echoes.push(&req.frame, now_monotonic_us());
+            } else if !driver_has_self_loopback && !req.suppress_echo {
+                // Synthesized TX echo for Trace / StateTable (diag frames included).
+                if let Err(TrySendError::Full(_)) = frame_tx.try_send(tx_echo) {
+                    dropped_frames.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if let (true, Some(i)) = (report_owner, origin_idx) {
+                taps.notify(i, DiagPortEvent::TxConfirmed(tx_echo));
+            }
+            // Other taps see this frame as ordinary bus traffic (as a second tester on the
+            // wire would). Restbus replay frames are virtual and excluded.
+            if !req.suppress_echo {
+                taps.deliver(&tx_echo, origin_idx);
+            }
+            if let (true, Some(ack)) = (report_owner, req.ack.as_ref()) {
+                let _ = ack.send(Ok(()));
+            }
+        }
+        Err((reason, driver_err)) if report_owner => {
+            if let Some(i) = origin_idx {
+                taps.notify(i, DiagPortEvent::TxRejected(req.frame, reason));
+            }
+            if let Some(ack) = req.ack.as_ref() {
+                let err =
+                    driver_err.unwrap_or_else(|| gate_reject_to_adapter_error(bus_id, reason));
+                let _ = ack.send(Err(err));
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+/// Deferred-TX failure; the message is only allocated when a UI caller waits on an ack.
+#[cold]
+fn tx_driver_failure(req: &TxDispatchRequest, why: &str) -> TxOutcome {
+    let err = req
+        .ack
+        .as_ref()
+        .map(|_| AdapterError::Driver(why.to_string()));
+    Err((DiagTxReject::DriverError, err))
+}
+
 /// Single owner of one `CanChannel`: TX drain (with the authoritative safety gate), RX burst
 /// fan-out to the StateTable ring and to D-003 diag taps, health refresh.
 ///
@@ -3548,6 +3643,8 @@ fn run_bus_io_loop(
     // Set when the loop ends because the channel died (not on a requested stop): fallback cause
     // when the driver has no `disconnect_reason`.
     let mut lost: Option<&'static str> = None;
+    // Frames awaiting a deferred verdict, indexed by driver TX slot.
+    let mut pending: [Option<PendingTx>; MAX_DEFERRED_TX] = std::array::from_fn(|_| None);
 
     while !bus_stop.load(Ordering::Acquire) && !engine_stop.load(Ordering::Acquire) {
         // 0. Cold path: diag tap add/remove.
@@ -3581,7 +3678,19 @@ fn run_bus_io_loop(
         }
 
         // 1. Drain outbound TX requests immediately
-        while let Ok(req) = tx_rx.try_recv() {
+        loop {
+            // Adapter TX queue full: leave requests queued. A closed gate still consumes (and
+            // rejects) them, and so does a stalled adapter (stale frames must not burst out
+            // once it recovers). Stalled = every slot timed out: one lost echo must not fail
+            // traffic that still flows through the other slots.
+            let ready = channel.tx_ready();
+            let stalled = || pending.iter().all(|p| matches!(p, Some(p) if p.expired));
+            if !ready && gate.verdict().is_ok() && !stalled() {
+                break;
+            }
+            let Ok(req) = tx_rx.try_recv() else {
+                break;
+            };
             // Resolve the diag origin. A tap registered just before this drain may not be
             // applied yet: re-apply control messages once before declaring it stale.
             let origin_idx = match req.origin {
@@ -3610,58 +3719,39 @@ fn run_bus_io_loop(
             };
             let sent = match verdict {
                 Err(reason) => Err((reason, None)),
+                Ok(()) if !ready => {
+                    tx_driver_failure(&req, "adapter TX queue is stalled; frame not sent")
+                        .map(|_| None)
+                }
                 Ok(()) => channel
-                    .send_frame(&req.frame)
+                    .send_frame_deferred(&req.frame)
                     .map_err(|e| (adapter_error_to_reject(&e), Some(e))),
             };
             drop(in_flight);
 
-            let result: Result<RawCanFrame, (DiagTxReject, Option<AdapterError>)> =
-                sent.map(|()| {
-                    if let Some(ref counter) = req.hw_tx_counter {
-                        counter.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let mut tx_echo = req.frame.with_flags(nexus_core::FLAG_TX);
-                    tx_echo.bus_id = bus_id;
-                    if tx_echo.timestamp_us == 0 || origin_idx.is_some() {
-                        tx_echo.timestamp_us = now_monotonic_us().max(1);
-                    }
-                    if driver_has_self_loopback && req.suppress_echo {
-                        pending_echoes.push(&req.frame, now_monotonic_us());
-                    } else if !driver_has_self_loopback && !req.suppress_echo {
-                        // Synthesized TX echo for Trace / StateTable (diag frames included).
-                        if let Err(TrySendError::Full(_)) = frame_tx.try_send(tx_echo) {
-                            dropped_frames.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    tx_echo
-                });
-
-            match result {
-                Ok(echo) => {
-                    if let Some(i) = origin_idx {
-                        taps.notify(i, DiagPortEvent::TxConfirmed(echo));
-                    }
-                    // Other taps see this frame as ordinary bus traffic (as a second tester
-                    // on the wire would). Restbus replay frames are virtual and excluded.
-                    if !req.suppress_echo {
-                        taps.deliver(&echo, origin_idx);
-                    }
-                    if let Some(ack) = req.ack {
-                        let _ = ack.send(Ok(()));
-                    }
+            let outcome = match sent {
+                Ok(Some(slot)) => {
+                    pending[usize::from(slot)] = Some(PendingTx {
+                        req,
+                        sent_at: Instant::now(),
+                        expired: false,
+                    });
+                    continue;
                 }
-                Err((reason, driver_err)) => {
-                    if let Some(i) = origin_idx {
-                        taps.notify(i, DiagPortEvent::TxRejected(req.frame, reason));
-                    }
-                    if let Some(ack) = req.ack {
-                        let err = driver_err
-                            .unwrap_or_else(|| gate_reject_to_adapter_error(bus_id, reason));
-                        let _ = ack.send(Err(err));
-                    }
-                }
-            }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
+            finish_tx(
+                bus_id,
+                &req,
+                outcome,
+                true,
+                &mut taps,
+                &frame_tx,
+                &dropped_frames,
+                &mut pending_echoes,
+                driver_has_self_loopback,
+            );
         }
 
         // 2. Burst-read up to 256 frames (waiting at most 1ms when idle for <25ms shutdown & snappy TX)
@@ -3691,6 +3781,48 @@ fn run_bus_io_loop(
             }
             Err(_) => {
                 rx_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // 2b. Deferred TX verdicts, after the RX that preceded them on the wire.
+        while let Some(v) = channel.take_tx_verdict() {
+            let Some(p) = pending.get_mut(usize::from(v.slot)).and_then(Option::take) else {
+                continue;
+            };
+            let outcome = match v.failure {
+                None => Ok(Some(v.timestamp_us)),
+                Some(why) => tx_driver_failure(&p.req, why),
+            };
+            finish_tx(
+                bus_id,
+                &p.req,
+                outcome,
+                !p.expired,
+                &mut taps,
+                &frame_tx,
+                &dropped_frames,
+                &mut pending_echoes,
+                driver_has_self_loopback,
+            );
+        }
+        for p in pending.iter_mut().flatten() {
+            if !p.expired && p.sent_at.elapsed() >= TX_VERDICT_TIMEOUT {
+                p.expired = true;
+                let outcome = tx_driver_failure(
+                    &p.req,
+                    "no TX confirmation from the adapter; the frame may still be sent",
+                );
+                finish_tx(
+                    bus_id,
+                    &p.req,
+                    outcome,
+                    true,
+                    &mut taps,
+                    &frame_tx,
+                    &dropped_frames,
+                    &mut pending_echoes,
+                    driver_has_self_loopback,
+                );
             }
         }
 
@@ -3742,6 +3874,20 @@ fn run_bus_io_loop(
     tx_armed.store(false, Ordering::SeqCst);
     // Disconnect / reset / mode change: the adapter side is disarmed before the channel goes.
     let _ = channel.set_tx_armed(false);
+    // Frames still awaiting a verdict will never get one.
+    for p in pending.iter_mut().filter_map(Option::take) {
+        finish_tx(
+            bus_id,
+            &p.req,
+            Err((DiagTxReject::Closed, Some(AdapterError::ChannelClosed))),
+            !p.expired,
+            &mut taps,
+            &frame_tx,
+            &dropped_frames,
+            &mut pending_echoes,
+            driver_has_self_loopback,
+        );
+    }
     // Close all diag taps and reject their queued sends with `Closed` before the channel goes.
     taps.shutdown(&tx_rx, &diag_ctl_rx);
     let _ = channel.close();
@@ -5544,26 +5690,26 @@ mod echo_suppress_pipeline_tests {
         }
     }
 
-    struct Harness {
-        tx: Sender<TxDispatchRequest>,
-        frames: Receiver<RawCanFrame>,
+    pub(super) struct Harness {
+        pub(super) tx: Sender<TxDispatchRequest>,
+        pub(super) frames: Receiver<RawCanFrame>,
+        pub(super) diag: Arc<DiagBusShared>,
         stop: Arc<AtomicBool>,
         join: Option<JoinHandle<()>>,
         acks: Option<Arc<Mutex<VecDeque<RawCanFrame>>>>,
     }
 
     impl Harness {
-        fn start(
+        pub(super) fn start(
             channel: Box<dyn CanChannel>,
             acks: Option<Arc<Mutex<VecDeque<RawCanFrame>>>>,
         ) -> Self {
             let (tx, tx_rx) = bounded::<TxDispatchRequest>(64);
             let (frame_tx, frames) = bounded::<RawCanFrame>(65_536);
             let stop = Arc::new(AtomicBool::new(false));
-            let (_diag, diag_ctl_rx) = DiagBusShared::new();
+            let (diag, diag_ctl_rx) = DiagBusShared::new();
             let s = Arc::clone(&stop);
             let join = thread::spawn(move || {
-                let _diag = _diag;
                 run_bus_io_loop(
                     0,
                     false,
@@ -5590,6 +5736,7 @@ mod echo_suppress_pipeline_tests {
             Self {
                 tx,
                 frames,
+                diag,
                 stop,
                 join: Some(join),
                 acks,
@@ -5632,7 +5779,7 @@ mod echo_suppress_pipeline_tests {
         }
 
         /// TX frames that reached the trace within `window`.
-        fn trace_tx(&self, window: Duration) -> Vec<RawCanFrame> {
+        pub(super) fn trace_tx(&self, window: Duration) -> Vec<RawCanFrame> {
             let deadline = Instant::now() + window;
             let mut out = Vec::new();
             while let Some(left) = deadline.checked_duration_since(Instant::now()) {
@@ -5840,5 +5987,263 @@ mod channel_arm_tests {
         assert!(engine.cmd_arm_active_bus(0, true).unwrap().tx_armed);
         engine.cmd_reset_session();
         assert_eq!(calls.lock().last(), Some(&false));
+    }
+}
+
+/// `gs_usb` TX confirmation (contract gs-usb-tx-confirm-v1): real `GsUsbChannel` on a fake device,
+/// driven by the real `run_bus_io_loop`.
+#[cfg(test)]
+mod gs_usb_tx_confirm_tests {
+    use super::diag_tap::RegisteredTap;
+    use super::echo_suppress_pipeline_tests::Harness;
+    use super::*;
+    use crate::drivers::gs_usb_drv::fake_dev::{self, frame, FakeDevice};
+
+    type Dev = Arc<Mutex<FakeDevice>>;
+    type Ack = Receiver<Result<(), AdapterError>>;
+
+    fn start() -> (Harness, Dev) {
+        let (channel, dev) = fake_dev::open();
+        (Harness::start(Box::new(channel), None), dev)
+    }
+
+    fn tap(h: &Harness) -> RegisteredTap {
+        let all = DiagTapFilter {
+            id: 0,
+            mask: 0,
+            extended: None,
+        };
+        h.diag.register(&[all], 1024).expect("tap")
+    }
+
+    fn request(h: &Harness, f: RawCanFrame, tap: Option<&RegisteredTap>) -> Ack {
+        let (ack, ack_rx) = bounded(1);
+        h.tx.send(TxDispatchRequest {
+            frame: f,
+            ack: Some(ack),
+            suppress_echo: false,
+            hw_tx_counter: None,
+            origin: tap.map_or(TxOrigin::Other, |t| TxOrigin::Tap {
+                slot: t.slot,
+                gen: t.gen,
+            }),
+            epoch: 0,
+        })
+        .expect("queue tx");
+        ack_rx
+    }
+
+    fn result(ack: &Ack) -> Result<(), AdapterError> {
+        ack.recv_timeout(Duration::from_secs(3)).expect("verdict")
+    }
+
+    fn wait_submitted(dev: &Dev, n: usize) {
+        let end = Instant::now() + Duration::from_secs(2);
+        while dev.lock().submitted.len() < n {
+            assert!(Instant::now() < end, "device never got {n} frames");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn events(t: &RegisteredTap) -> Vec<DiagPortEvent> {
+        std::iter::from_fn(|| t.events.recv_timeout(Duration::from_millis(50)).ok()).collect()
+    }
+
+    /// Transmits queued frames slower than the host sends them (an unthrottled sender overflows
+    /// the 64-frame device queue) until the returned closure is called.
+    fn run_device(dev: &Dev) -> impl FnOnce() {
+        let dev = Arc::clone(dev);
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&done);
+        let device = thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                dev.lock().transmit_one(None);
+                thread::sleep(Duration::from_micros(200));
+            }
+        });
+        move || {
+            stop.store(true, Ordering::Release);
+            device.join().unwrap();
+        }
+    }
+
+    fn bus_order(dev: &FakeDevice) -> Vec<u16> {
+        dev.on_bus
+            .iter()
+            .map(|w| u16::from_le_bytes([w[12], w[13]]))
+            .collect()
+    }
+
+    #[test]
+    fn t1_silent_adapter_never_blocks_the_io_thread() {
+        let (h, dev) = start();
+        dev.lock().complete_urbs = false;
+        let acks: Vec<Ack> = (0..20)
+            .map(|i| request(&h, frame(0x100 + i, &[1]), None))
+            .collect();
+        wait_submitted(&dev, 10);
+        dev.lock().receive(&frame(0x300, &[3]));
+        let rx = h.frames.recv_timeout(Duration::from_millis(100));
+        assert_eq!(rx.expect("RX still flows").arb_id, 0x300);
+        for ack in &acks {
+            assert!(result(ack).is_err());
+        }
+        assert_eq!(dev.lock().submitted.len(), 10);
+        let t = Instant::now();
+        drop(h);
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn t2_confirmation_waits_for_the_echo() {
+        let (h, dev) = start();
+        let t = tap(&h);
+        let ack = request(&h, frame(0x123, &[1]), Some(&t));
+        wait_submitted(&dev, 1);
+        assert!(h.trace_tx(Duration::from_millis(60)).is_empty());
+        assert!(events(&t).is_empty());
+        assert!(ack.try_recv().is_err());
+        dev.lock().transmit_one(None);
+        result(&ack).expect("confirmed");
+        assert_eq!(h.trace_tx(Duration::from_millis(60)).len(), 1);
+        let got = events(&t);
+        assert!(
+            matches!(got[..], [DiagPortEvent::TxConfirmed(_)]),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn t3_confirmation_precedes_rx_that_followed_the_echo() {
+        let (h, dev) = start();
+        let t = tap(&h);
+        let ack = request(&h, frame(0x7E0, &[1]), Some(&t));
+        wait_submitted(&dev, 1);
+        {
+            let mut dev = dev.lock();
+            dev.transmit_one(None);
+            dev.receive(&frame(0x7E8, &[2]));
+        }
+        result(&ack).expect("confirmed");
+        let got = events(&t);
+        assert!(
+            matches!(
+                got[..],
+                [DiagPortEvent::TxConfirmed(_), DiagPortEvent::Rx(_)]
+            ),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn t4_burst_of_585_frames_reaches_the_bus_complete_and_in_order() {
+        let (h, dev) = start();
+        let stop_device = run_device(&dev);
+        let acks: Vec<Ack> = (0..585u16)
+            .map(|i| request(&h, frame(0x7E0, &i.to_le_bytes()), None))
+            .collect();
+        let failed = acks.iter().filter(|a| result(a).is_err()).count();
+        stop_device();
+        let dev = dev.lock();
+        assert_eq!(bus_order(&dev), (0..585).collect::<Vec<u16>>());
+        assert_eq!(failed, 0);
+        assert!(dev.max_outstanding <= MAX_DEFERRED_TX);
+    }
+
+    #[test]
+    fn t5_tx_failed_bit_counts_only_when_requested() {
+        for requested in [true, false] {
+            let (h, dev) = start();
+            dev.lock().slot_tx_confirmation = requested;
+            let t = tap(&h);
+            let ack = request(&h, frame(0x123, &[1]), Some(&t));
+            wait_submitted(&dev, 1);
+            dev.lock().transmit_one(Some(5));
+            let res = result(&ack);
+            let trace = h.trace_tx(Duration::from_millis(60));
+            let got = events(&t);
+            if requested {
+                assert!(
+                    matches!(&res, Err(AdapterError::Driver(m)) if m.contains("arbitration")),
+                    "{res:?}"
+                );
+                assert!(trace.is_empty());
+                assert!(
+                    matches!(
+                        got[..],
+                        [DiagPortEvent::TxRejected(_, DiagTxReject::DriverError)]
+                    ),
+                    "{got:?}"
+                );
+            } else {
+                res.expect("confirmed");
+                assert_eq!(trace.len(), 1);
+                assert!(
+                    matches!(got[..], [DiagPortEvent::TxConfirmed(_)]),
+                    "{got:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn t6_timeout_reports_once_and_keeps_the_slot_until_the_late_echo() {
+        let (h, dev) = start();
+        let t = tap(&h);
+        let first = request(&h, frame(0x111, &[1]), Some(&t));
+        assert!(result(&first).is_err());
+        let _second = request(&h, frame(0x222, &[2]), None);
+        wait_submitted(&dev, 2);
+        assert_eq!(dev.lock().submitted[1][0], 1, "slot 0 is still occupied");
+        dev.lock().transmit_one(None);
+        let trace = h.trace_tx(Duration::from_millis(60));
+        assert_eq!(trace.len(), 1);
+        assert_eq!(trace[0].arb_id, 0x111);
+        let got = events(&t);
+        assert!(
+            matches!(got[..], [DiagPortEvent::TxRejected(..)]),
+            "{got:?}"
+        );
+        let _third = request(&h, frame(0x333, &[3]), None);
+        wait_submitted(&dev, 3);
+        assert_eq!(dev.lock().submitted[2][0], 0, "slot 0 freed by the echo");
+    }
+
+    #[test]
+    fn t7_failed_urb_frees_the_slot_and_errors_the_owner() {
+        let (h, dev) = start();
+        dev.lock().fail_urbs = true;
+        let started = Instant::now();
+        for i in 0..2 * MAX_DEFERRED_TX as u32 {
+            let res = result(&request(&h, frame(i, &[1]), None));
+            assert!(
+                matches!(&res, Err(AdapterError::Driver(m)) if m.contains("bulk OUT")),
+                "{res:?}"
+            );
+        }
+        assert!(
+            started.elapsed() < TX_VERDICT_TIMEOUT,
+            "errors, not timeouts"
+        );
+        assert_eq!(dev.lock().submitted.len(), 2 * MAX_DEFERRED_TX);
+        assert!(h.trace_tx(Duration::from_millis(30)).is_empty());
+    }
+
+    #[test]
+    fn t9_one_lost_echo_does_not_fail_later_traffic() {
+        let (h, dev) = start();
+        let lost = request(&h, frame(0x7E0, &0u16.to_le_bytes()), None);
+        wait_submitted(&dev, 1);
+        dev.lock().transmit_one_losing_echo();
+        assert!(result(&lost).is_err());
+        let stop_device = run_device(&dev);
+        let acks: Vec<Ack> = (1..=100u16)
+            .map(|i| request(&h, frame(0x7E0, &i.to_le_bytes()), None))
+            .collect();
+        for ack in &acks {
+            result(ack).expect("confirmed through the other slots");
+        }
+        stop_device();
+        assert_eq!(bus_order(&dev.lock()), (0..=100).collect::<Vec<u16>>());
     }
 }
