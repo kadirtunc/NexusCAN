@@ -3503,7 +3503,7 @@ struct PendingTx {
     expired: bool,
 }
 
-/// `Ok`: the frame went out (`Some` = adapter echo time).
+/// `Ok`: the frame went out (`Some` = its TX time, `None` = keep the time already in the frame).
 type TxOutcome = Result<Option<u64>, (DiagTxReject, Option<AdapterError>)>;
 
 /// The one place a TX outcome is applied: counter, trace echo, taps, ack.
@@ -3524,16 +3524,14 @@ fn finish_tx(
         TxOrigin::Tap { slot, gen } => taps.lookup(slot, gen),
     };
     match outcome {
-        Ok(confirmed_us) => {
+        Ok(tx_time_us) => {
             if let Some(ref counter) = req.hw_tx_counter {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
             let mut tx_echo = req.frame.with_flags(nexus_core::FLAG_TX);
             tx_echo.bus_id = bus_id;
-            if let Some(us) = confirmed_us {
+            if let Some(us) = tx_time_us {
                 tx_echo.timestamp_us = us;
-            } else if tx_echo.timestamp_us == 0 || origin_idx.is_some() {
-                tx_echo.timestamp_us = now_monotonic_us().max(1);
             }
             if driver_has_self_loopback && req.suppress_echo {
                 pending_echoes.push(&req.frame, now_monotonic_us());
@@ -3717,6 +3715,8 @@ fn run_bus_io_loop(
                 Some(i) if taps.is_slot_closed(i) => Err(DiagTxReject::Closed),
                 _ => gate.verdict_for_epoch(req.epoch),
             };
+            // Taken before the write: a reply can carry a kernel RX time from before it returns.
+            let write_us = now_monotonic_us().max(1);
             let sent = match verdict {
                 Err(reason) => Err((reason, None)),
                 Ok(()) if !ready => {
@@ -3738,7 +3738,9 @@ fn run_bus_io_loop(
                     });
                     continue;
                 }
-                Ok(None) => Ok(None),
+                Ok(None) => {
+                    Ok((req.frame.timestamp_us == 0 || origin_idx.is_some()).then_some(write_us))
+                }
                 Err(e) => Err(e),
             };
             finish_tx(
