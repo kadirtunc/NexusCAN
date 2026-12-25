@@ -119,7 +119,13 @@ async fn wss_and_https_connect_through_self_signed_ca() {
             close.extend_from_slice(&4003u16.to_be_bytes());
             close.extend_from_slice(b"DEVICE_TOKEN_REVOKED");
             tls.write_all(&close).await.unwrap();
-            let _ = tokio::time::timeout(Duration::from_secs(1), read_client_frame(&mut tls)).await;
+            // Read until the client closes: dropping a socket with unread data resets it, and on
+            // Windows the reset discards the close frame the client has not read yet.
+            let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut sink = [0u8; 4096];
+                while matches!(tls.read(&mut sink).await, Ok(n) if n > 0) {}
+            })
+            .await;
         }
         saw_pong
     });

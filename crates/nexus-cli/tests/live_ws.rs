@@ -505,7 +505,7 @@ async fn wss_live_with_pinned_self_signed_cert() {
         std::env::temp_dir().join(format!("nexuscan-web-tls-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tls_dir);
     let toml = format!(
-        "[can]\ninterface = \"mock0\"\nenable_fd = false\n[web]\nenabled = true\nbind = \"127.0.0.1:0\"\ntls = true\ntls_dir = \"{}\"\ntoken = \"{TOKEN}\"\n",
+        "[can]\ninterface = \"mock0\"\nenable_fd = false\n[web]\nenabled = true\nbind = \"127.0.0.1:0\"\ntls = true\ntls_dir = '{}'\ntoken = \"{TOKEN}\"\n",
         tls_dir.display()
     );
     let cfg = resolve(&toml, &[]).unwrap();

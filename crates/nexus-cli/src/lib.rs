@@ -1598,7 +1598,7 @@ token = "nxc_tok_hwlo_test_1234567890"
         let mut saw_connected = false;
         let mut saw_disconnected = false;
         let mut frames_at_connect = 0u64;
-        while started.elapsed() < Duration::from_secs(12) {
+        while started.elapsed() < nexus_core::testing::scaled(Duration::from_secs(12)) {
             let status = handle.live_snapshot().status;
             if status.cloud_connected && !saw_connected {
                 saw_connected = true;
@@ -1627,7 +1627,7 @@ token = "nxc_tok_hwlo_test_1234567890"
             "agent did not reconnect after half-open link ({elapsed:?})"
         );
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < nexus_core::testing::scaled(Duration::from_secs(10)),
             "detection took {elapsed:?}"
         );
         assert!(
